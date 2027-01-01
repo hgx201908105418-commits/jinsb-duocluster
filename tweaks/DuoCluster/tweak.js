@@ -1,11 +1,10 @@
-// DuoCluster 1.6.7 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.8 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
-//   - All hooks defer heavy work asynchronously via after() with generation guard (stateGen)
-//   - Non-CC bars (SBStatusBarWindow / Home / Lock / Switcher) stay showRing=1 across CC open/close
-//   - CC internal bars (SBControlCenterWindow / isCCBar=true) are strictly skipped (cc_bar_skip)
+//   - Zero CC global-toggle IPC storm: non-CC bars stay showRing=1 continuously while
+//     SBControlCenterWindow internal bars (isCCBar=true) are skipped natively (cc_bar_skip)
 //   - Multi-scene window discovery (connectedScenes + allWindowsIncludingInternalWindows) & CC->Home reuse reset
 //   - Caps detached win=nil pool records by dropping references only (never writing showRing=0)
 //   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
@@ -20,7 +19,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.7";
+  const VERSION = "1.6.8";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -74,14 +73,9 @@
   let hiddenGrabbers = [];
   let pendingBars = [];
   let pendingColors = [];
-  let pendingCCBars = [];
   let pendingFullGlobal = false;
   let scheduledFlushGen = -1;
   let scheduledFlushDelay = 999;
-  let ccMainVC = null;
-  let ccActive = false;
-  let ccOpening = false;
-  let ccDismissing = false;
   let stateGen = 0;
   let nextBarId = 1;
   let recordSeq = 0;
@@ -1086,41 +1080,10 @@
   // ---------------- Exclusive Visibility State Machine ----------------
   // Invariant: NEVER (nativeHidden && ringHidden) and NEVER (!nativeHidden && !ringHidden)
   // for any bar with a container and cached native glyphs.
-  function queryCCActive() {
-    if (ccDismissing) return false;
-    const SBCC = safeClass("SBControlCenterController");
-    if (SBCC) {
-      let sbCC = null;
-      if (responds(SBCC, "sharedInstanceIfExists")) sbCC = safeCall(SBCC, "sharedInstanceIfExists");
-      else if (responds(SBCC, "sharedInstance")) sbCC = safeCall(SBCC, "sharedInstance");
-      if (sbCC) {
-        if (responds(sbCC, "isVisible")) {
-          const v = safeCall(sbCC, "isVisible");
-          if (v !== null && v !== undefined) return !!v;
-        }
-        if (responds(sbCC, "isPresented")) {
-          const v = safeCall(sbCC, "isPresented");
-          if (v !== null && v !== undefined) return !!v;
-        }
-      }
-    }
-    if (ccMainVC) {
-      if (responds(ccMainVC, "presentationState")) {
-        const st = Number(safeCall(ccMainVC, "presentationState"));
-        if (Number.isFinite(st)) return st === 1 || st === 2;
-      }
-      if (responds(ccMainVC, "viewIfLoaded")) {
-        const v = safeCall(ccMainVC, "viewIfLoaded");
-        if (!v || !safeCall(v, "window") || safeCall(v, "isHidden")) return false;
-      }
-    }
-    return ccActive;
-  }
-
-  // Non-CC bars (SBStatusBarWindow / Home / Lock / Switcher) NEVER flip to showRing=false when CC opens:
-  // iOS hides SBStatusBarWindow behind SBControlCenterWindow during CC, and CC renders its own independent
-  // status bar inside SBControlCenterWindow (isCCBar=true, skipped via cc_bar_skip). Keeping non-CC bars
-  // permanently armed eliminates BOTH CC-close native icon flashes and post-CC stuck-on-native bugs.
+  // Architecture:
+  //   - Non-CC bars (SBStatusBarWindow / Home / Lock / Switcher) stay showRing=1 continuously across CC open/close.
+  //   - CC internal bars (SBControlCenterWindow / CCUIStatusBar, isCCBar=true) are permanently skipped (cc_bar_skip),
+  //     letting iOS's native 120Hz CC fade reveal the already-armed ring underneath with zero CC toggle IPC storm.
   function computeShowRing(rec) {
     if (!active || !rec || !rec.container) return false;
     if (rec.isCCBar || rec.inCC) return false;
@@ -1182,8 +1145,6 @@
           LOG_PREFIX +
             "vis | " +
             (reason || "sync") +
-            " | cc=" +
-            (ccActive ? 1 : 0) +
             " | bar=" +
             rec.id +
             " | showRing=" +
@@ -1228,7 +1189,7 @@
           ? 1
           : 0
         : 0;
-    const sig = [rec.isLock ? 1 : 0, ccTag, ccActive ? 1 : 0, natHid, ringHid, winCn, barVis].join("|");
+    const sig = [rec.isLock ? 1 : 0, ccTag, natHid, ringHid, winCn, barVis].join("|");
     if (!force && rec.lastAuditSig === sig) return;
     rec.lastAuditSig = sig;
     try {
@@ -1240,8 +1201,6 @@
           !!rec.isLock +
           " | isCCBar=" +
           ccTag +
-          " | isCCActive=" +
-          !!ccActive +
           " | nativeHidden=" +
           natHid +
           " | ringHidden=" +
@@ -1262,27 +1221,6 @@
     }
   }
 
-  function logCCEvent(hookName) {
-    try {
-      const parts = [];
-      for (let i = 0; i < barRecords.length; i++) {
-        const rec = barRecords[i];
-        const tag = rec.isCCBar || rec.inCC ? (rec.expanded ? "E" : "C") : rec.isLock ? "L" : "H";
-        parts.push(rec.id + ":" + (rec.lastShown ? 1 : 0) + tag);
-      }
-      log(
-        LOG_PREFIX +
-          "cc | " +
-          hookName +
-          " | cc=" +
-          (ccActive ? 1 : 0) +
-          " | bars=[" +
-          parts.join(",") +
-          "]"
-      );
-    } catch (_) {}
-  }
-
   function pruneDetachedRecords(fromTimer) {
     const kept = [];
     const detachedNonCC = [];
@@ -1292,13 +1230,11 @@
       const hasSuper = !!safeCall(rec.bar, "superview");
       if (rec.isCCBar || rec.inCC) {
         if (!hasWin && !hasSuper) {
-          if (fromTimer) rec.windowless++;
-          // CC bars are never taken over and iOS recreates them each open; drop detached refs immediately once CC is closed or after 1 tick.
-          if (ccActive && rec.windowless < 1) kept.push(rec);
-        } else {
-          rec.windowless = 0;
-          kept.push(rec);
+          // CC bars are never taken over and iOS recreates them each open; drop detached refs immediately.
+          continue;
         }
+        rec.windowless = 0;
+        kept.push(rec);
         continue;
       }
       if (hasWin) {
@@ -1320,56 +1256,6 @@
       detachedNonCC.length = MAX_DETACHED_NON_CC;
     }
     barRecords = kept.concat(detachedNonCC);
-  }
-
-  // Synchronously restore live (win != nil) Home/Lock/Switcher bars at the instant CC starts dismissing,
-  // with SBStatusBarWindow (bar=1) strictly first, using cached refs only (zero tree walks / zero redraws).
-  function restoreLiveHomeBarsNow(reason) {
-    ccDismissing = true;
-    ccActive = false;
-    ccOpening = false;
-    const g = ++stateGen;
-    const liveRestored = applyVisibilityAll(reason, true);
-    logCCEvent(reason);
-    for (let i = 0; i < liveRestored.length; i++) {
-      logBarAudit(liveRestored[i], reason, false);
-    }
-    scheduleGlobalSync(true);
-    after(1.5, () => {
-      if (!active || g !== stateGen) return;
-      ccDismissing = false;
-      reconcileCCActive("cc_dismiss_timeout_reconcile");
-    });
-  }
-
-  function setCCActive(nextCC, hookName) {
-    const target = !!nextCC;
-    const changed = target !== ccActive;
-    ccDismissing = false;
-    ccActive = target;
-    ccOpening = false;
-    const g = ++stateGen;
-    applyVisibilityAll(hookName, false);
-    logCCEvent(hookName);
-    logAllBarsAudit(hookName, false);
-    if (!target) {
-      // Immediately re-discover & full-scan Home/Lock/Switcher bars in 1ms so newly reattached windows & 6th subview are covered.
-      scheduleGlobalSync(true);
-    } else if (changed) {
-      after(0.8, () => {
-        if (!active || g !== stateGen) return;
-        reconcileCCActive("cc_timeout_reconcile");
-      });
-    }
-  }
-
-  function reconcileCCActive(reason) {
-    const liveCC = queryCCActive();
-    if (liveCC !== ccActive) {
-      setCCActive(liveCC, reason);
-      return true;
-    }
-    return false;
   }
 
   function restoreBarViews(rec, reason) {
@@ -1914,12 +1800,7 @@
         return;
       }
 
-      if (
-        pendingColors.length === 0 &&
-        pendingBars.length === 0 &&
-        pendingCCBars.length === 0 &&
-        !pendingFullGlobal
-      ) {
+      if (pendingColors.length === 0 && pendingBars.length === 0 && !pendingFullGlobal) {
         return;
       }
       scheduledFlushGen = -1;
@@ -1927,15 +1808,10 @@
 
       const colors = pendingColors;
       const bars = pendingBars;
-      const ccBars = pendingCCBars;
       const doGlobal = pendingFullGlobal;
       pendingColors = [];
       pendingBars = [];
-      pendingCCBars = [];
       pendingFullGlobal = false;
-
-      // Reconcile authoritative CC state before applying any deferred update.
-      if (reconcileCCActive("flush_reconcile")) return;
 
       for (let i = 0; i < colors.length; i++) {
         const item = colors[i];
@@ -1943,9 +1819,6 @@
         const rec = getOrCreateRecord(item.bar);
         rec.styleColor = item.color;
         syncBar(item.bar, false, false, "fg_color");
-      }
-      for (let i = 0; i < ccBars.length; i++) {
-        syncBarsUnderView(ccBars[i], 0);
       }
       for (let i = 0; i < bars.length; i++) {
         const item = bars[i];
@@ -1973,20 +1846,14 @@
     scheduleFlush(urgent ? 0.001 : 0.015);
   }
 
-  function scheduleGlobalSync(urgent) {
-    pendingFullGlobal = true;
-    scheduleFlush(urgent ? 0.001 : 0.015);
-  }
-
   // ---------------- Hooks & Lifecycle ----------------
   cfg = readPrefs();
 
-  // Only low-frequency, event-driven hooks — NO layoutSubviews / applyStyleAttributes: / hitTest:.
-  // Drawing & tree walks stay async via after(); inline callbacks ONLY call applyVisibility on cached refs.
+  // Only 4 low-frequency, event-driven STUIStatusBar hooks — NO layoutSubviews / applyStyleAttributes: / hitTest:
+  // and ZERO CC global-toggle hooks (non-CC bars stay showRing=1 continuously; SBControlCenterWindow bars skip natively).
   const hData = installHook("STUIStatusBar", "_updateWithAggregatedData:", (self, orig) => {
     orig();
     if (!active) return;
-    if (ccActive) reconcileCCActive("data_cc_reconcile");
     const rec = findRecordForBar(self);
     if (rec && rec.hiddenViews.length > 0) {
       applyVisibility(rec, computeShowRing(rec), "data_inline");
@@ -2022,7 +1889,7 @@
     }
   });
 
-  // One-shot window attachment lifecycle: catches SBStatusBarReusePool -> SBHomeScreenWindow / SBCoverSheetWindow / SBMainSwitcherWindow on frame 0.
+  // One-shot window attachment lifecycle: catches SBStatusBarReusePool -> Home/Lock/Switcher on frame 0 and resets CC latch.
   const hMoveWin = installHook("STUIStatusBar", "didMoveToWindow", (self, orig) => {
     orig();
     if (!active) return;
@@ -2049,96 +1916,8 @@
     scheduleBarSync(self, false, true);
   });
 
-  // Authoritative Control Center presentation & dismissal hooks (all low-frequency: 1 call per gesture).
-  // presentationState: 0=dismissed, 1=presenting, 2=presented, 3=dismissing.
-  const hCCState = installHook("CCUIMainViewController", "setPresentationState:", (self, orig, state) => {
-    ccMainVC = self;
-    const res = orig();
-    if (!active) return res;
-    const st = Number(state);
-    if (st === 3) {
-      restoreLiveHomeBarsNow("cc_state_3");
-    } else if (st === 0) {
-      ccDismissing = false;
-      setCCActive(false, "cc_state_0");
-    } else if (st === 1 || st === 2) {
-      ccDismissing = false;
-      if (!ccActive) setCCActive(true, "cc_state_" + st);
-    } else {
-      const nextCC = queryCCActive();
-      if (nextCC !== ccActive) setCCActive(nextCC, "cc_state_x");
-    }
-    return res;
-  });
-
-  const hCCBeginDismiss = installHook("CCUIMainViewController", "_beginDismissalAnimated:interactive:", (self, orig) => {
-    ccMainVC = self;
-    const res = orig();
-    if (!active) return res;
-    restoreLiveHomeBarsNow("cc_begin_dismiss");
-    return res;
-  });
-
-  const hCCDismiss = installHook("CCUIMainViewController", "_endDismissalWithUUID:animated:", (self, orig) => {
-    ccMainVC = self;
-    const res = orig();
-    if (!active) return res;
-    ccDismissing = false;
-    setCCActive(false, "cc_end_dismiss");
-    return res;
-  });
-
-  const hCCDisappear = installHook("CCUIMainViewController", "viewDidDisappear:", (self, orig) => {
-    ccMainVC = self;
-    const res = orig();
-    if (!active) return res;
-    ccDismissing = false;
-    setCCActive(false, "cc_view_disappear");
-    return res;
-  });
-
-  const hSBCCWill = installHook("SBControlCenterController", "_willPresent", (self, orig) => {
-    const res = orig();
-    if (!active) return res;
-    ccDismissing = false;
-    if (!ccActive) setCCActive(true, "sb_cc_will_present");
-    return res;
-  });
-
-  const hSBCCWillDismiss = installHook("SBControlCenterController", "_willDismiss", (self, orig) => {
-    const res = orig();
-    if (!active) return res;
-    restoreLiveHomeBarsNow("sb_cc_will_dismiss");
-    return res;
-  });
-
-  const hSBCCDid = installHook("SBControlCenterController", "_didDismiss", (self, orig) => {
-    const res = orig();
-    if (!active) return res;
-    ccDismissing = false;
-    setCCActive(false, "sb_cc_did_dismiss");
-    return res;
-  });
-
-  // Never mutate ccActive on CCUIStatusBar.prepareForPresentation (no-op hook retained only for compatibility).
-  const hCCPrep = installHook("CCUIStatusBar", "prepareForPresentation", (self, orig) => orig());
-
-  const ccHookTags = [
-    hCCState ? "state" : null,
-    hCCBeginDismiss ? "beginDismiss" : null,
-    hCCDismiss ? "endDismiss" : null,
-    hCCDisappear ? "disappear" : null,
-    hSBCCWill ? "sbWill" : null,
-    hSBCCWillDismiss ? "sbWillDismiss" : null,
-    hSBCCDid ? "sbDid" : null,
-    hMoveWin ? "moveWin" : null,
-  ].filter(Boolean);
-
   onPrefs(() => {
     cfg = readPrefs();
-    ccDismissing = false;
-    ccActive = queryCCActive();
-    ccOpening = false;
     stateGen++;
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
@@ -2152,21 +1931,14 @@
     active = !!on;
     stateGen++;
     if (!active) {
-      ccDismissing = false;
-      ccActive = false;
-      ccOpening = false;
       pendingBars = [];
       pendingColors = [];
-      pendingCCBars = [];
       pendingFullGlobal = false;
       for (let i = 0; i < barRecords.length; i++) restoreBarViews(barRecords[i], "switch_off");
       restoreGrabbers();
       return;
     }
     cfg = readPrefs();
-    ccDismissing = false;
-    ccActive = queryCCActive();
-    ccOpening = false;
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
@@ -2180,7 +1952,6 @@
   syncLSGrabber(active && cfg.hideLSGrabber);
   every(5.0, () => {
     if (!active) return;
-    reconcileCCActive("timer_cc_reconcile");
     timerTick++;
     const fullScan = barRecords.length === 0 || timerTick % 3 === 0;
     syncAllBars(true, true, fullScan, fullScan ? "timer_discover" : "timer");
@@ -2197,6 +1968,6 @@
       " ios=" +
       (dev.system || "?") +
       " hooks=" +
-      [hData ? "data" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-", "cc[" + ccHookTags.join("+") + "]"].join(",")
+      [hData ? "data" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-", hMoveWin ? "moveWin" : "-"].join(",")
   );
 })();
