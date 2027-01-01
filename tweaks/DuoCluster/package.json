@@ -1,7 +1,7 @@
 {
   "id": "com.antigravity.duocluster",
   "name": "DuoCluster",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "author": "Antigravity",
   "section": "Status Bar",
   "only": "bar",
@@ -84,8 +84,8 @@
       "title": "水平微调 / Offset X (pt)",
       "kind": "slider",
       "default": 0,
-      "min": -30,
-      "max": 30,
+      "min": -80,
+      "max": 80,
       "step": 1
     },
     {

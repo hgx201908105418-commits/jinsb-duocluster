@@ -1,11 +1,11 @@
-// DuoCluster 1.6.0 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.1 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
 //   - All hooks defer heavy work asynchronously via after() with generation guard (stateGen)
 //   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
-//   - Authoritative Control Center state via CCUIMainViewController.setPresentationState:
+//   - Authoritative Control Center state via SBControlCenterController + CCUIMainViewController
 //   - Screen-absolute right-ear anchor via UIScreen.mainScreen.bounds.width
 //   - No direct Proxy identity comparison / Map keys (uses isEqual: + DUO_TAG)
 //   - CGPath / CGColor passed opaquely as JSPtr (safe on A19 Pro MTE, jinsb 1.0.11+)
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.0";
+  const VERSION = "1.6.1";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -246,7 +246,7 @@
       customHex,
       customRGBA: parseHexColor(customHex),
       scale: parseNumber("scale", 100, 60, 160) / 100.0,
-      offsetX: parseNumber("offsetX", 0, -30, 30),
+      offsetX: parseNumber("offsetX", 0, -80, 80),
       offsetY: parseNumber("offsetY", 0, -20, 20),
       hideLSGrabber: parseBool("hideLSGrabber", false),
     };
@@ -1050,9 +1050,31 @@
   // Invariant: NEVER (nativeHidden && ringHidden) and NEVER (!nativeHidden && !ringHidden)
   // for any bar with a container and cached native glyphs.
   function queryCCActive() {
-    if (ccMainVC && responds(ccMainVC, "presentationState")) {
-      const st = Number(safeCall(ccMainVC, "presentationState"));
-      if (Number.isFinite(st)) return st !== 0;
+    const SBCC = safeClass("SBControlCenterController");
+    if (SBCC) {
+      let sbCC = null;
+      if (responds(SBCC, "sharedInstanceIfExists")) sbCC = safeCall(SBCC, "sharedInstanceIfExists");
+      else if (responds(SBCC, "sharedInstance")) sbCC = safeCall(SBCC, "sharedInstance");
+      if (sbCC) {
+        if (responds(sbCC, "isVisible")) {
+          const v = safeCall(sbCC, "isVisible");
+          if (v !== null && v !== undefined) return !!v;
+        }
+        if (responds(sbCC, "isPresented")) {
+          const v = safeCall(sbCC, "isPresented");
+          if (v !== null && v !== undefined) return !!v;
+        }
+      }
+    }
+    if (ccMainVC) {
+      if (responds(ccMainVC, "presentationState")) {
+        const st = Number(safeCall(ccMainVC, "presentationState"));
+        if (Number.isFinite(st)) return st !== 0;
+      }
+      if (responds(ccMainVC, "viewIfLoaded")) {
+        const v = safeCall(ccMainVC, "viewIfLoaded");
+        if (!v || !safeCall(v, "window") || safeCall(v, "isHidden")) return false;
+      }
     }
     return ccActive;
   }
@@ -1104,6 +1126,52 @@
       const rec = barRecords[i];
       applyVisibility(rec, computeShowRing(rec), reason);
     }
+  }
+
+  function logCCEvent(hookName) {
+    try {
+      const parts = [];
+      for (let i = 0; i < barRecords.length; i++) {
+        const rec = barRecords[i];
+        parts.push(rec.id + ":" + (rec.lastShown ? 1 : 0) + (rec.expanded ? "E" : rec.inCC ? "C" : ""));
+      }
+      log(
+        LOG_PREFIX +
+          "cc | " +
+          hookName +
+          " | cc=" +
+          (ccActive ? 1 : 0) +
+          " | bars=[" +
+          parts.join(",") +
+          "]"
+      );
+    } catch (_) {}
+  }
+
+  function setCCActive(nextCC, hookName) {
+    const target = !!nextCC;
+    const changed = target !== ccActive;
+    ccActive = target;
+    const g = ++stateGen;
+    applyVisibilityAll(hookName);
+    logCCEvent(hookName);
+    if (!target) {
+      scheduleGlobalSync();
+    } else if (changed) {
+      after(0.8, () => {
+        if (!active || g !== stateGen) return;
+        reconcileCCActive("cc_timeout_reconcile");
+      });
+    }
+  }
+
+  function reconcileCCActive(reason) {
+    const liveCC = queryCCActive();
+    if (liveCC !== ccActive) {
+      setCCActive(liveCC, reason);
+      return true;
+    }
+    return false;
   }
 
   function restoreBarViews(rec, reason) {
@@ -1447,13 +1515,7 @@
       pendingFullGlobal = false;
 
       // Reconcile authoritative CC state before applying any deferred update.
-      const liveCC = queryCCActive();
-      if (liveCC !== ccActive) {
-        ccActive = liveCC;
-        stateGen++;
-        applyVisibilityAll("flush_reconcile");
-        return;
-      }
+      if (reconcileCCActive("flush_reconcile")) return;
 
       for (let i = 0; i < colors.length; i++) {
         const item = colors[i];
@@ -1508,6 +1570,7 @@
   const hData = installHook("STUIStatusBar", "_updateWithAggregatedData:", (self, orig) => {
     orig();
     if (!active) return;
+    if (ccActive) reconcileCCActive("data_cc_reconcile");
     const rec = findRecordForBar(self);
     if (rec && rec.hiddenViews.length > 0) {
       applyVisibility(rec, computeShowRing(rec), "data_inline");
@@ -1527,29 +1590,15 @@
     scheduleColorSync(self, color);
   });
 
-  // Authoritative Control Center presentation state machine (0=dismissed, 1=presenting, 2=presented, 3=dismissing).
+  // Authoritative Control Center presentation & dismissal hooks (all low-frequency: 1 call per gesture).
   const hCCState = installHook("CCUIMainViewController", "setPresentationState:", (self, orig, state) => {
     ccMainVC = self;
     const res = orig();
     if (!active) return res;
-    const nextCC = Number(state) !== 0;
+    const st = Number(state);
+    const nextCC = Number.isFinite(st) ? st !== 0 : queryCCActive();
     if (nextCC !== ccActive) {
-      ccActive = nextCC;
-      const g = ++stateGen;
-      applyVisibilityAll(nextCC ? "cc_state_" + Number(state) : "cc_state_0");
-      if (!nextCC) {
-        scheduleGlobalSync();
-      } else {
-        after(0.8, () => {
-          if (!active || g !== stateGen) return;
-          const liveCC = queryCCActive();
-          if (liveCC !== ccActive) {
-            ccActive = liveCC;
-            stateGen++;
-            applyVisibilityAll("cc_timeout_reconcile");
-          }
-        });
-      }
+      setCCActive(nextCC, "cc_state_" + (Number.isFinite(st) ? st : "x"));
     }
     return res;
   });
@@ -1558,10 +1607,29 @@
     ccMainVC = self;
     const res = orig();
     if (!active) return res;
-    ccActive = false;
-    stateGen++;
-    applyVisibilityAll("cc_end_dismiss");
-    scheduleGlobalSync();
+    setCCActive(false, "cc_end_dismiss");
+    return res;
+  });
+
+  const hCCDisappear = installHook("CCUIMainViewController", "viewDidDisappear:", (self, orig) => {
+    ccMainVC = self;
+    const res = orig();
+    if (!active) return res;
+    if (ccActive) setCCActive(false, "cc_view_disappear");
+    return res;
+  });
+
+  const hSBCCWill = installHook("SBControlCenterController", "_willPresent", (self, orig) => {
+    const res = orig();
+    if (!active) return res;
+    if (!ccActive) setCCActive(true, "sb_cc_will_present");
+    return res;
+  });
+
+  const hSBCCDid = installHook("SBControlCenterController", "_didDismiss", (self, orig) => {
+    const res = orig();
+    if (!active) return res;
+    setCCActive(false, "sb_cc_did_dismiss");
     return res;
   });
 
@@ -1572,7 +1640,14 @@
     return res;
   });
 
-  const hasCCHooks = hCCState || hCCDismiss || hCCPrep;
+  const ccHookTags = [
+    hCCState ? "state" : null,
+    hCCDismiss ? "endDismiss" : null,
+    hCCDisappear ? "disappear" : null,
+    hSBCCWill ? "sbWill" : null,
+    hSBCCDid ? "sbDid" : null,
+    hCCPrep ? "prep" : null,
+  ].filter(Boolean);
 
   function syncCCRecords(forceFullScan) {
     const list = barRecords.slice();
@@ -1623,12 +1698,7 @@
   syncLSGrabber(active && cfg.hideLSGrabber);
   every(5.0, () => {
     if (!active) return;
-    const liveCC = queryCCActive();
-    if (liveCC !== ccActive) {
-      ccActive = liveCC;
-      stateGen++;
-      applyVisibilityAll("timer_cc_reconcile");
-    }
+    reconcileCCActive("timer_cc_reconcile");
     timerTick++;
     const discover = barRecords.length === 0 || timerTick % 3 === 0;
     syncAllBars(true, discover, false, "timer");
@@ -1645,6 +1715,6 @@
       " ios=" +
       (dev.system || "?") +
       " hooks=" +
-      [hData ? "data" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-", hasCCHooks ? "cc" : "-"].join(",")
+      [hData ? "data" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-", "cc[" + ccHookTags.join("+") + "]"].join(",")
   );
 })();

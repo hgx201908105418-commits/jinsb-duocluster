@@ -468,6 +468,10 @@ function createJinsbHarness(opts = {}) {
     CSTeachableMomentsContainerView: makeObj("CSTeachableMomentsContainerViewClass", {}),
     CSControlCenterGrabberView: makeObj("CSControlCenterGrabberViewClass", {}),
     CCUIMainViewController: makeObj("CCUIMainViewControllerClass", {}),
+    SBControlCenterController: makeObj("SBControlCenterControllerClass", {
+      sharedInstanceIfExists: () => wrap(sbCCController),
+      sharedInstance: () => wrap(sbCCController),
+    }),
     CCUIStatusBar: makeObj("CCUIStatusBarClass", {}),
     STUIStatusBar_Wrapper: makeObj("STUIStatusBar_WrapperClass", {}),
     CCUIOverlayStatusBarPresentationProvider: makeObj("CCUIOverlayStatusBarPresentationProviderClass", {}),
@@ -717,6 +721,16 @@ function createJinsbHarness(opts = {}) {
     });
   }
 
+  const sbCCProps = { isVisible: false };
+  const sbCCController = makeObj(
+    "SBControlCenterController",
+    {
+      isVisible: () => sbCCProps.isVisible,
+      isPresented: () => sbCCProps.isVisible,
+    },
+    sbCCProps
+  );
+
   const ccVCProps = { presentationState: 0 };
   const ccVC = makeObj(
     "CCUIMainViewController",
@@ -738,6 +752,7 @@ function createJinsbHarness(opts = {}) {
   function triggerCCState(nextState) {
     const fn = hooks.get("CCUIMainViewController|setPresentationState:");
     assert.ok(fn, "CCUIMainViewController setPresentationState: hook must be installed");
+    sbCCProps.isVisible = Number(nextState) !== 0;
     fn(
       wrap(ccVC),
       () => {
@@ -751,7 +766,24 @@ function createJinsbHarness(opts = {}) {
     const fn = hooks.get("CCUIMainViewController|_endDismissalWithUUID:animated:");
     assert.ok(fn, "CC end dismissal hook must be installed");
     ccVCProps.presentationState = 0;
+    sbCCProps.isVisible = false;
     fn(wrap(ccVC), () => {}, null, animated);
+  }
+
+  function triggerCCDisappear(animated = true) {
+    const fn = hooks.get("CCUIMainViewController|viewDidDisappear:");
+    assert.ok(fn, "CCUIMainViewController viewDidDisappear: hook must be installed");
+    ccVCProps.presentationState = 0;
+    sbCCProps.isVisible = false;
+    fn(wrap(ccVC), () => {}, animated);
+  }
+
+  function triggerSBCCDidDismiss() {
+    const fn = hooks.get("SBControlCenterController|_didDismiss");
+    assert.ok(fn, "SBControlCenterController _didDismiss hook must be installed");
+    ccVCProps.presentationState = 0;
+    sbCCProps.isVisible = false;
+    fn(wrap(sbCCController), () => {});
   }
 
   function fireEveryTicks(count = 1) {
@@ -816,9 +848,12 @@ function createJinsbHarness(opts = {}) {
     triggerDataUpdate,
     triggerFgColor,
     triggerStyleUpdate,
+    sbCCProps,
     triggerCCPrepare,
     triggerCCState,
     triggerCCDismiss,
+    triggerCCDisappear,
+    triggerSBCCDidDismiss,
     fireEveryTicks,
     fireAfterTimers,
     setPrefs,
@@ -1475,6 +1510,58 @@ test("15. Visibility state machine enforces ringHidden !== nativeHidden, guards 
     "diagnostic visibility transition logs must be emitted"
   );
 });
+
+test("16. CC state self-heals via SBControlCenterController.isVisible / viewDidDisappear / _didDismiss and offsetX supports -60pt", () => {
+  const h = createJinsbHarness();
+  const homeBar = h.makeStatusBar({ battery: 88, dualSimView: true });
+  const lockBar = h.makeStatusBar({ battery: 88, dualSimView: true });
+  h.state.bars.push(homeBar.bar, lockBar.bar);
+  h.start();
+
+  const cHome = h.getContainer(homeBar.fg);
+  const cLock = h.getContainer(lockBar.fg);
+  const baseX = cHome.__props.frame[0];
+
+  // 1) Wider offsetX (-60pt) must NOT clamp at -30pt
+  h.setPrefs({ offsetX: -60 });
+  assert.equal(cHome.__props.frame[0], baseX - 60, "offsetX = -60 must shift ring by -60pt");
+
+  // 2) Simulate _endDismissalWithUUID:animated: NEVER firing: CC closes silently (SBCC.isVisible -> false)
+  h.triggerCCState(1);
+  assert.equal(cHome.__props.hidden, true);
+  assert.equal(cLock.__props.hidden, true);
+
+  // Self-heal via _updateWithAggregatedData: restores BOTH Home and Lock bars immediately
+  h.sbCCProps.isVisible = false;
+  h.triggerDataUpdate(homeBar.bar);
+  assert.equal(cHome.__props.hidden, false, "Home bar must self-heal to showRing=true on data update");
+  assert.equal(cLock.__props.hidden, false, "Lock bar must also self-heal to showRing=true");
+
+  // 3) Self-heal via every(5.0) timer when no data update fires
+  h.triggerCCState(1);
+  assert.equal(cHome.__props.hidden, true);
+  h.sbCCProps.isVisible = false;
+  h.fireEveryTicks(1);
+  assert.equal(cHome.__props.hidden, false, "Home bar must self-heal via 5s timer");
+  assert.equal(cLock.__props.hidden, false, "Lock bar must self-heal via 5s timer");
+
+  // 4) viewDidDisappear: and SBControlCenterController._didDismiss restore all bars & emit cc diagnostic logs
+  h.triggerCCState(1);
+  h.triggerCCDisappear(true);
+  assert.equal(cHome.__props.hidden, false, "viewDidDisappear: must restore Home ring");
+  assert.equal(cLock.__props.hidden, false, "viewDidDisappear: must restore Lock ring");
+
+  h.triggerCCState(1);
+  h.triggerSBCCDidDismiss();
+  assert.equal(cHome.__props.hidden, false, "SBControlCenterController._didDismiss must restore Home ring");
+  assert.equal(cLock.__props.hidden, false, "SBControlCenterController._didDismiss must restore Lock ring");
+
+  assert.ok(
+    h.logs.some((l) => /cc \| .+ \| cc=[01] \| bars=\[/.test(l)),
+    "CC hook diagnostic log must include hook name, cc state, and per-bar showRing"
+  );
+});
+
 
 
 
