@@ -346,6 +346,18 @@ function createJinsbHarness(opts = {}) {
           }
           return [rect[0] + ox, rect[1] + oy, rect[2], rect[3]];
         },
+        "convertPoint:fromView:": (pt, source) => {
+          // Inverse of convertRect:toView: from window/screen (source == null) into view's local space
+          let ox = 0;
+          let oy = 0;
+          let cur = view;
+          while (cur && cur !== source) {
+            ox += cur.__props.frame[0];
+            oy += cur.__props.frame[1];
+            cur = cur.__props.superview;
+          }
+          return [pt[0] - ox, pt[1] - oy];
+        },
         isHidden: () => props.hidden,
         "setHidden:": (h) => {
           props.hidden = !!h;
@@ -1795,6 +1807,69 @@ test("20. Discovers deeply nested SBHomeScreenWindow status bar via connectedSce
   assert.ok(cPooled && cPooled.__props.hidden === false, "pooled bar moved from CC(E) to SBHomeScreenWindow must clear latch and show ring");
   assert.ok(pooledBar.stockViews.every((v) => v.__props.hidden === true), "reused Home bar stock glyphs must be hidden");
 });
+
+test("21. Pixel-locked convertPoint:fromView:(nil) X anchor across Home & CC(C), frame-0 sync hide on new CC(C) bar, and cached green ring (zero gray-track flash)", () => {
+  const h = createJinsbHarness({ numericBool: true });
+
+  // Home bar with live 88% charging (green ring + bolt)
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] });
+  const homeBar = h.makeStatusBar({ battery: 88, charging: true, wifi: 3, cellularBars: 3, dualSimView: true });
+  homeBar.bar.__props.window = sbWin;
+  h.state.bars.push(homeBar.bar);
+  h.start();
+
+  const cHome = h.getContainer(homeBar.fg);
+  const homeScreenCX = cHome.__props.frame[0] + cHome.__props.frame[2] / 2;
+
+  // Brand-new CC(C) compact bar nested at x=83 inside SBControlCenterWindow, with UNPOPULATED battery=0 on frame 0!
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
+  const ccCompact = h.makeStatusBar({
+    hasWindow: false,
+    battery: 0,
+    charging: false,
+    wifiEnabled: false,
+    wifi: -1,
+    cellularEnabled: false,
+    cellularBars: 0,
+    dualSimView: true,
+    includeStockGlyphs: false,
+  });
+  ccCompact.bar.__methods["setFrame:"]([0, 0, 303, 54]);
+  ccCompact.fg.__methods["setFrame:"]([0, 0, 303, 54]);
+  const cSim = h.makeViewObj("STUIStatusBarDualCellularSignalView", { frame: [219, 21, 20, 14] });
+  const cWifi = h.makeViewObj("STUIStatusBarWifiSignalView", { frame: [241, 21, 16, 13] });
+  const cBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [261, 21, 27, 13] });
+  ccCompact.fg.__methods["addSubview:"](cSim);
+  ccCompact.fg.__methods["addSubview:"](cWifi);
+  ccCompact.fg.__methods["addSubview:"](cBatt);
+  const compactWrapper = h.makeViewObj(
+    "STUIStatusBar_Wrapper",
+    { frame: [83, 0, 303, 54], window: ccWin },
+    { statusBar: () => ccCompact.bar, mode: () => 0 }
+  );
+  compactWrapper.__methods["addSubview:"](ccCompact.bar);
+  ccWin.__methods["addSubview:"](compactWrapper);
+
+  // Fire didMoveToWindow on brand-new live CC(C) bar -> MUST mount & hide stock glyphs SYNCHRONOUSLY BEFORE fireAfterTimers()!
+  h.triggerMoveToWindow(ccCompact.bar);
+
+  const cCC = h.getContainer(ccCompact.fg);
+  assert.ok(cCC && cCC.__props.hidden === false, "new live CC(C) bar must mount and show ring synchronously on frame 0");
+  assert.equal(cSim.__props.hidden, true, "new CC(C) stock signal must be hidden on frame 0 (zero 1-2 frame flash)");
+  assert.equal(cWifi.__props.hidden, true, "new CC(C) stock wifi must be hidden on frame 0");
+  assert.equal(cBatt.__props.hidden, true, "new CC(C) stock battery must be hidden on frame 0");
+
+  // 1) X coordinate pixel-locked to Home bar via convertPoint:fromView:(nil)
+  const ccScreenCX = 83 + cCC.__props.frame[0] + cCC.__props.frame[2] / 2;
+  assert.equal(ccScreenCX, homeScreenCX, `CC(C) screen CX (${ccScreenCX}) must exactly match Home CX (${homeScreenCX})`);
+
+  // 2) Cached green charging ring immediately painted (NEVER all-gray empty track despite unpopulated capacity=0!)
+  const L = h.getLayers(cCC);
+  assert.equal(L.progress.__props.hidden, false, "new CC(C) ring must immediately show colored progress arc, never gray empty track");
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#34c759", "new CC(C) ring must inherit cached green charging color");
+  assert.equal(L.bolt.__props.hidden, false, "new CC(C) ring must inherit cached charging bolt");
+});
+
 
 
 

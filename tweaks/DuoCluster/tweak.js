@@ -1,14 +1,14 @@
-// DuoCluster 1.6.9 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.10 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
 //   - Zero CC global-toggle IPC storm: non-CC bars AND CC compact bar (C) stay showRing=1 with
-//     the same screen-absolute anchor, while ONLY CC expanded bar (E) is skipped natively
+//     the same pixel-locked convertPoint:fromView:(nil) screen anchor, while ONLY CC expanded bar (E) is skipped
+//   - Frame-0 synchronous first-mount for new live bars & cached battery state guard (zero gray-ring flash)
 //   - Multi-scene window discovery (connectedScenes + allWindowsIncludingInternalWindows) & CC->Home reuse reset
 //   - Caps detached win=nil pool records by dropping references only (never writing showRing=0)
 //   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
-//   - Screen-absolute right-ear anchor via UIScreen.mainScreen.bounds.width
 //   - No direct Proxy identity comparison / Map keys (uses isEqual: + DUO_TAG)
 //   - CGPath / CGColor passed opaquely as JSPtr (safe on A19 Pro MTE, jinsb 1.0.11+)
 //   - respondsToSelector: checked & cached before optional getters (fixes Issue #65)
@@ -19,7 +19,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.9";
+  const VERSION = "1.6.10";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -411,14 +411,19 @@
       hasData: lastKnownState.hasData,
     };
 
+    let hasValidBatt = false;
     if (data) {
-      next.hasData = true;
       const batt = responds(data, "mainBatteryEntry") ? safeCall(data, "mainBatteryEntry") : null;
       if (batt) {
-        const cap = responds(batt, "capacity") ? Number(safeCall(batt, "capacity")) : next.pct;
-        if (Number.isFinite(cap)) next.pct = clamp(Math.round(cap), 0, 100);
-        if (responds(batt, "state")) next.charging = Number(safeCall(batt, "state")) !== 0;
-        if (responds(batt, "saverModeActive") && safeCall(batt, "saverModeActive")) next.lowPower = true;
+        const battEnabled = responds(batt, "isEnabled") ? !!safeCall(batt, "isEnabled") : true;
+        const cap = responds(batt, "capacity") ? Number(safeCall(batt, "capacity")) : NaN;
+        if (battEnabled && Number.isFinite(cap) && (cap > 0 || !lastKnownState.hasData || lastKnownState.pct === 0)) {
+          hasValidBatt = true;
+          next.hasData = true;
+          next.pct = clamp(Math.round(cap), 0, 100);
+          if (responds(batt, "state")) next.charging = Number(safeCall(batt, "state")) !== 0;
+          if (responds(batt, "saverModeActive") && safeCall(batt, "saverModeActive")) next.lowPower = true;
+        }
       }
 
       const wifiEntry = responds(data, "wifiEntry") ? safeCall(data, "wifiEntry") : null;
@@ -426,7 +431,7 @@
         if (safeCall(wifiEntry, "isEnabled")) {
           const wv = responds(wifiEntry, "displayValue") ? Number(safeCall(wifiEntry, "displayValue")) : 0;
           next.wifi = Number.isFinite(wv) ? clamp(Math.round(wv), 0, 3) : 0;
-        } else {
+        } else if (hasValidBatt || !lastKnownState.hasData) {
           next.wifi = -1;
         }
       }
@@ -440,38 +445,43 @@
         ? extractCellular(safeCall(data, "secondaryCellularEntry"))
         : { enabled: false, bars: 0, type: 0 };
 
-      let chosen = { enabled: false, bars: 0, type: 0 };
-      if (cfg.simMode === "secondary") {
-        chosen = c2.enabled ? c2 : c1.enabled ? c1 : chosen;
-      } else if (cfg.simMode === "strongest") {
-        if (c1.enabled && c2.enabled) chosen = c2.bars > c1.bars ? c2 : c1;
-        else chosen = c1.enabled ? c1 : c2.enabled ? c2 : chosen;
-      } else {
-        chosen = c1.enabled ? c1 : c2.enabled ? c2 : chosen;
-      }
+      if (hasValidBatt || c1.enabled || c2.enabled || air || !lastKnownState.hasData) {
+        let chosen = { enabled: false, bars: 0, type: 0 };
+        if (cfg.simMode === "secondary") {
+          chosen = c2.enabled ? c2 : c1.enabled ? c1 : chosen;
+        } else if (cfg.simMode === "strongest") {
+          if (c1.enabled && c2.enabled) chosen = c2.bars > c1.bars ? c2 : c1;
+          else chosen = c1.enabled ? c1 : c2.enabled ? c2 : chosen;
+        } else {
+          chosen = c1.enabled ? c1 : c2.enabled ? c2 : chosen;
+        }
 
-      next.cellBars = chosen.enabled ? chosen.bars : 0;
-      next.cellType = chosen.enabled ? chosen.type : 0;
-      // If cellular entry is enabled, clear airplane mode unless explicitly enabled.
-      if (chosen.enabled && !airEntry) air = false;
-      next.airplane = air;
+        next.cellBars = chosen.enabled ? chosen.bars : 0;
+        next.cellType = chosen.enabled ? chosen.type : 0;
+        // If cellular entry is enabled, clear airplane mode unless explicitly enabled.
+        if (chosen.enabled && !airEntry) air = false;
+        next.airplane = air;
+      }
     }
 
     if (stockCellText) next.cellText = stockCellText;
     else if (next.cellType && CELL_TYPE_MAP[next.cellType]) next.cellText = CELL_TYPE_MAP[next.cellType];
+    else if (lastKnownState.cellText && next.cellBars > 0 && !next.airplane && !hasValidBatt) next.cellText = lastKnownState.cellText;
     else next.cellText = "";
 
-    lastKnownState = {
-      pct: next.pct,
-      charging: next.charging,
-      lowPower: next.lowPower,
-      wifi: next.wifi,
-      cellBars: next.cellBars,
-      cellType: next.cellType,
-      cellText: next.cellText,
-      airplane: next.airplane,
-      hasData: next.hasData,
-    };
+    if (hasValidBatt || !lastKnownState.hasData) {
+      lastKnownState = {
+        pct: next.pct,
+        charging: next.charging,
+        lowPower: next.lowPower,
+        wifi: next.wifi,
+        cellBars: next.cellBars,
+        cellType: next.cellType,
+        cellText: next.cellText,
+        airplane: next.airplane,
+        hasData: next.hasData || hasValidBatt,
+      };
+    }
     return next;
   }
 
@@ -1352,6 +1362,35 @@
     return sum;
   }
 
+  function computeLocalCenterX(host, win, screenW, screenCX, hostW, hostH) {
+    // Preferred: convert fixed screen/window X directly into host's local coordinate space via convertPoint:fromView:(nil).
+    // Automatically handles inset wrappers (CC(C) compact bar, Lock Screen, App splash) and transforms with pixel precision.
+    if (win && responds(host, "convertPoint:fromView:")) {
+      const pt = safeCall(host, "convertPoint:fromView:", [screenCX, 0], null);
+      if (pt && pt.length >= 2 && Number.isFinite(pt[0])) {
+        return { cx: pt[0], hostOffsetX: screenCX - pt[0] };
+      }
+    }
+    let refView = win;
+    if (!refView) {
+      let cur = host;
+      for (let d = 0; d < 10; d++) {
+        const sv = safeCall(cur, "superview");
+        if (!sv) break;
+        cur = sv;
+        const tb = safeCall(cur, "bounds");
+        if (tb && tb[2] >= screenW - 2) break;
+      }
+      if (!equalObj(cur, host)) refView = cur;
+    }
+    let hostOffsetX = 0;
+    if (refView) {
+      const conv = safeCall(host, "convertRect:toView:", [0, 0, hostW, hostH], refView);
+      if (conv && conv.length === 4 && Number.isFinite(conv[0])) hostOffsetX = conv[0];
+    }
+    return { cx: screenCX - hostOffsetX, hostOffsetX };
+  }
+
   function syncBar(bar, fromTimer, forceFullScan, reason) {
     if (!bar) return;
     let rec = getOrCreateRecord(bar);
@@ -1430,6 +1469,22 @@
           } else {
             rec.windowless = 0;
           }
+          if (hasWindow && rec.lastBaseY > 0) {
+            const screenW = getScreenWidth();
+            const bounds = safeCall(rec.host, "bounds");
+            const hostW = bounds && bounds[2] > 0 ? bounds[2] : screenW;
+            const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
+            const screenCX = screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX;
+            const loc = computeLocalCenterX(rec.host, liveWin, screenW, screenCX, hostW, hostH);
+            const fx = Math.round(loc.cx - rec.lastSize / 2.0);
+            const fy = Math.round(rec.lastBaseY - cfg.offsetY - rec.lastSize / 2.0);
+            const fk = fx + "," + fy + "," + rec.lastSize;
+            if (rec.lastFrameKey !== fk) {
+              rec.lastFrameKey = fk;
+              safeCall(rec.container, "setFrame:", [fx, fy, rec.lastSize, rec.lastSize]);
+              safeCall(rec.host, "bringSubviewToFront:", rec.container);
+            }
+          }
           const wantRing = computeShowRing(rec);
           const tagReason = reason || (hasWindow ? "fast_sync" : "fast_pool");
           if (wantRing) {
@@ -1471,35 +1526,22 @@
         rec.lastRenderKey = "";
         rec.lastFrameKey = "";
         rec.lastSize = 0;
+        rec.lastBaseY = 0;
         rec.lastSubCount = -1;
         rec.lastRegionSubSum = -1;
       } else if (!equalObj(safeCall(rec.container, "superview"), host)) {
         safeCall(host, "addSubview:", rec.container);
       }
 
-      // Uniform screen-absolute X coordinate conversion using UIScreen.mainScreen.bounds.width.
+      // Uniform screen-absolute X coordinate conversion using UIScreen.mainScreen.bounds.width + convertPoint:fromView:(nil).
       const screenW = getScreenWidth();
       const bounds = safeCall(host, "bounds");
       const hostW = bounds && bounds[2] > 0 ? bounds[2] : screenW;
       const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
       const win = liveWin;
-      let refView = win;
-      if (!refView) {
-        let cur = host;
-        for (let d = 0; d < 10; d++) {
-          const sv = safeCall(cur, "superview");
-          if (!sv) break;
-          cur = sv;
-          const tb = safeCall(cur, "bounds");
-          if (tb && tb[2] >= screenW - 2) break;
-        }
-        if (!equalObj(cur, host)) refView = cur;
-      }
-      let hostOffsetX = 0;
-      if (refView) {
-        const conv = safeCall(host, "convertRect:toView:", [0, 0, hostW, hostH], refView);
-        if (conv && conv.length === 4 && Number.isFinite(conv[0])) hostOffsetX = conv[0];
-      }
+      const screenCX = screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX;
+      const loc = computeLocalCenterX(host, win, screenW, screenCX, hostW, hostH);
+      const hostOffsetX = loc.hostOffsetX;
       const rightEdgeX = screenW * RIGHT_REGION_RATIO;
       const leftEdgeX = screenW * LEFT_REGION_RATIO;
 
@@ -1530,6 +1572,10 @@
         rec.classified = true;
         if (cfg.ccBehavior === "expand") {
           restoreBarViews(rec, "cc_expanded_fallback");
+          if (rec.container) {
+            safeCall(rec.container, "removeFromSuperview");
+            rec.container = null;
+          }
           logBarAudit(rec, "cc_expanded_fallback", false);
           return;
         }
@@ -1556,17 +1602,16 @@
       const state = readStatusData(bar, ctx.stockCellText);
       const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
 
-      // Screen-absolute right-ear symmetry anchor: identical X across Home, Lock Screen, and App splash.
+      // Pixel-locked screen-absolute right-ear anchor: identical X across Home, Lock Screen, App, and CC(C) compact bar.
       const sz = Math.round(clamp(BASE_RING_SIZE * cfg.scale, 12.0, 64.0));
       const baseY = ctx.battRect
         ? ctx.battRect[1] + ctx.battRect[3] / 2.0
         : ctx.clockRect
           ? ctx.clockRect[1] + ctx.clockRect[3] / 2.0
           : hostH / 2.0;
+      rec.lastBaseY = baseY;
       const cy = baseY - cfg.offsetY;
-      const screenCX = screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX;
-      const cx = screenCX - hostOffsetX;
-      const fx = Math.round(cx - sz / 2.0);
+      const fx = Math.round(loc.cx - sz / 2.0);
       const fy = Math.round(cy - sz / 2.0);
       const frameKey = fx + "," + fy + "," + sz;
       rec.lastSize = sz;
@@ -1875,27 +1920,38 @@
     orig();
     if (!active) return;
     const rec = findRecordForBar(self);
-    if (rec && rec.hiddenViews.length > 0) {
-      applyVisibility(rec, computeShowRing(rec), "fg_inline");
+    if (rec && rec.container) {
+      if (rec.hiddenViews.length > 0) {
+        applyVisibility(rec, computeShowRing(rec), "fg_inline");
+      }
+      if (color && isAdaptiveColorMode()) {
+        scheduleColorSync(self, color, false);
+      }
+      return;
     }
-    const isNew = !rec || !rec.container;
-    if (color && isAdaptiveColorMode()) {
-      scheduleColorSync(self, color, isNew);
-    } else if (isNew) {
+    // Brand-new live bar (e.g. newly spawned CC(C) compact bar): hide native glyphs & mount cached-state ring on frame 0!
+    if (safeCall(self, "window")) {
+      const fresh = getOrCreateRecord(self);
+      if (color && isAdaptiveColorMode()) fresh.styleColor = color;
+      syncBar(self, false, true, "fg_new_inline");
+    } else if (color && isAdaptiveColorMode()) {
+      scheduleColorSync(self, color, true);
+    } else {
       scheduleBarSync(self, false, true);
     }
   });
 
-  // One-shot window attachment lifecycle: catches SBStatusBarReusePool -> Home/Lock/Switcher on frame 0 and resets CC latch.
+  // One-shot window attachment lifecycle: catches newly attached live bars (Home/Lock/Switcher/CC(C)) on frame 0 and resets CC latch.
   const hMoveWin = installHook("STUIStatusBar", "didMoveToWindow", (self, orig) => {
     orig();
     if (!active) return;
+    const win = safeCall(self, "window");
     const rec = findRecordForBar(self);
-    if (rec) {
+    if (rec && rec.container) {
       if (!rec.roleFinal) rec.classified = false;
-      const win = safeCall(self, "window");
       if (win) {
         if (isCCClassName(getClassName(win))) {
+          if (!rec.inCC) rec.classified = false;
           rec.inCC = true;
           rec.isCCBar = true;
         } else if (rec.isCCBar || rec.inCC) {
@@ -1909,8 +1965,22 @@
       if (rec.hiddenViews.length > 0) {
         applyVisibility(rec, computeShowRing(rec), "move_win_inline");
       }
+      scheduleBarSync(self, false, true);
+      return;
     }
-    scheduleBarSync(self, false, true);
+    // Brand-new live bar (or CC(E) bar moving back into a non-CC window): mount synchronously on frame 0 to prevent 1-2 frame flash!
+    if (win) {
+      if (rec && !isCCClassName(getClassName(win)) && (rec.isCCBar || rec.inCC)) {
+        rec.inCC = false;
+        rec.isCCBar = false;
+        rec.expanded = false;
+        rec.classified = false;
+        rec.roleFinal = false;
+      }
+      syncBar(self, false, true, "move_win_new_inline");
+    } else {
+      scheduleBarSync(self, false, true);
+    }
   });
 
   onPrefs(() => {
