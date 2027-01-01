@@ -1,11 +1,12 @@
-// DuoCluster 1.5.1 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.0 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
-//   - All hooks defer heavy work asynchronously via after() so SpringBoard main thread never stalls
-//   - Screen-absolute right-ear anchor via UIScreen.mainScreen.bounds.width (identical across Home/Lock/App)
-//   - Instant single-property hide on CCUIStatusBar.prepareForPresentation (zero pull-down ghosting)
+//   - All hooks defer heavy work asynchronously via after() with generation guard (stateGen)
+//   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
+//   - Authoritative Control Center state via CCUIMainViewController.setPresentationState:
+//   - Screen-absolute right-ear anchor via UIScreen.mainScreen.bounds.width
 //   - No direct Proxy identity comparison / Map keys (uses isEqual: + DUO_TAG)
 //   - CGPath / CGColor passed opaquely as JSPtr (safe on A19 Pro MTE, jinsb 1.0.11+)
 //   - respondsToSelector: checked & cached before optional getters (fixes Issue #65)
@@ -16,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.5.1";
+  const VERSION = "1.6.0";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -70,8 +71,11 @@
   let pendingColors = [];
   let pendingCCBars = [];
   let pendingFullGlobal = false;
-  let flushScheduled = false;
-  let ccHiddenActive = false;
+  let scheduledFlushGen = -1;
+  let ccMainVC = null;
+  let ccActive = false;
+  let stateGen = 0;
+  let nextBarId = 1;
   let timerTick = 0;
   let lastKnownState = {
     pct: 100,
@@ -1031,13 +1035,10 @@
               if (!ctx.battRect || r[3] < ctx.battRect[3]) ctx.battRect = r;
             }
           }
-          if (!isHid) safeCall(sub, "setHidden:", true);
           if (!mine) {
             rec.hiddenViews.push(sub);
             registerGone(sub, "setHidden:", 0);
           }
-        } else if (mine) {
-          safeCall(sub, "setHidden:", false);
         }
       }
 
@@ -1045,13 +1046,71 @@
     }
   }
 
-  function restoreBarViews(rec) {
-    if (!rec) return;
-    for (let i = 0; i < rec.hiddenViews.length; i++) {
-      safeCall(rec.hiddenViews[i], "setHidden:", false);
+  // ---------------- Exclusive Visibility State Machine ----------------
+  // Invariant: NEVER (nativeHidden && ringHidden) and NEVER (!nativeHidden && !ringHidden)
+  // for any bar with a container and cached native glyphs.
+  function queryCCActive() {
+    if (ccMainVC && responds(ccMainVC, "presentationState")) {
+      const st = Number(safeCall(ccMainVC, "presentationState"));
+      if (Number.isFinite(st)) return st !== 0;
     }
+    return ccActive;
+  }
+
+  function computeShowRing(rec) {
+    if (!active || !rec || !rec.container) return false;
+    if (!rec.hasContent) return false;
+    if (rec.expanded && cfg.ccBehavior === "expand") return false;
+    if (ccActive && cfg.ccBehavior === "expand") return false;
+    return true;
+  }
+
+  function applyVisibility(rec, showRing, reason) {
+    if (!rec) return;
+    const wantRing = !!showRing;
+    if (rec.container) {
+      const wantContainerHidden = !wantRing;
+      if (!!safeCall(rec.container, "isHidden") !== wantContainerHidden) {
+        safeCall(rec.container, "setHidden:", wantContainerHidden);
+      }
+    }
+    for (let i = 0; i < rec.hiddenViews.length; i++) {
+      const v = rec.hiddenViews[i];
+      if (!v) continue;
+      if (!!safeCall(v, "isHidden") !== wantRing) {
+        safeCall(v, "setHidden:", wantRing);
+      }
+    }
+    if (rec.lastShown !== wantRing) {
+      rec.lastShown = wantRing;
+      try {
+        log(
+          LOG_PREFIX +
+            "vis | " +
+            (reason || "sync") +
+            " | cc=" +
+            (ccActive ? 1 : 0) +
+            " | bar=" +
+            rec.id +
+            " | showRing=" +
+            (wantRing ? 1 : 0)
+        );
+      } catch (_) {}
+    }
+  }
+
+  function applyVisibilityAll(reason) {
+    for (let i = 0; i < barRecords.length; i++) {
+      const rec = barRecords[i];
+      applyVisibility(rec, computeShowRing(rec), reason);
+    }
+  }
+
+  function restoreBarViews(rec, reason) {
+    if (!rec) return;
+    rec.hasContent = false;
+    applyVisibility(rec, false, reason || "restore");
     rec.hiddenViews = [];
-    if (rec.container && !safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
   }
 
   function getScreenWidth() {
@@ -1075,6 +1134,7 @@
     const existing = findRecordForBar(bar);
     if (existing) return existing;
     const rec = {
+      id: nextBarId++,
       bar,
       host: null,
       container: null,
@@ -1091,7 +1151,8 @@
       roleFinal: false,
       inCC: false,
       expanded: false,
-      hiddenByCC: false,
+      hasContent: false,
+      lastShown: null,
       windowless: 0,
       inLayout: false,
     };
@@ -1107,46 +1168,7 @@
     return CELL_TEXT_RE.test(trimmed) ? trimmed.toUpperCase() : "";
   }
 
-  function rehideCachedGlyphs(rec) {
-    if (!rec || !rec.hiddenViews.length) return;
-    if (rec.expanded && cfg.ccBehavior === "expand") return;
-    for (let i = 0; i < rec.hiddenViews.length; i++) {
-      const v = rec.hiddenViews[i];
-      if (!safeCall(v, "isHidden")) safeCall(v, "setHidden:", true);
-    }
-  }
-
-  function hideAllContainersForCC() {
-    ccHiddenActive = true;
-    for (let i = 0; i < barRecords.length; i++) {
-      const rec = barRecords[i];
-      if (rec.container && !safeCall(rec.container, "isHidden")) {
-        safeCall(rec.container, "setHidden:", true);
-        rec.hiddenByCC = true;
-      }
-    }
-  }
-
-  // Always run synchronously on dismissal (both cleanupForDismissal and _endDismissalWithUUID:animated:):
-  // single-property writes on already-cached references only — zero walkHost, zero views(), zero redraws.
-  function restoreContainersAfterCC() {
-    ccHiddenActive = false;
-    for (let i = 0; i < barRecords.length; i++) {
-      const rec = barRecords[i];
-      if (rec.expanded && cfg.ccBehavior === "expand") {
-        rec.hiddenByCC = false;
-        continue;
-      }
-      rehideCachedGlyphs(rec);
-      const shouldRestore = rec.hiddenByCC || (!rec.inCC && rec.hiddenViews.length > 0 && !!rec.lastFrameKey);
-      rec.hiddenByCC = false;
-      if (shouldRestore && rec.container && safeCall(rec.container, "isHidden")) {
-        safeCall(rec.container, "setHidden:", false);
-      }
-    }
-  }
-
-  function syncBar(bar, fromTimer, forceFullScan) {
+  function syncBar(bar, fromTimer, forceFullScan, reason) {
     if (!bar) return;
     const rec = getOrCreateRecord(bar);
     if (rec.inLayout) return;
@@ -1154,7 +1176,7 @@
 
     try {
       if (!active) {
-        restoreBarViews(rec);
+        restoreBarViews(rec, "inactive");
         return;
       }
 
@@ -1166,7 +1188,7 @@
         rec.classified = role.definitive || role.settled;
       }
       if (rec.expanded && cfg.ccBehavior === "expand") {
-        restoreBarViews(rec);
+        restoreBarViews(rec, "cc_expanded_bar");
         return;
       }
 
@@ -1177,43 +1199,34 @@
         let intact = curSubCount === rec.lastSubCount && !!safeCall(rec.container, "superview");
         if (intact) {
           for (let i = 0; i < rec.hiddenViews.length; i++) {
-            const v = rec.hiddenViews[i];
-            if (!safeCall(v, "superview")) {
+            if (!safeCall(rec.hiddenViews[i], "superview")) {
               intact = false;
               break;
             }
-            if (!safeCall(v, "isHidden")) safeCall(v, "setHidden:", true);
           }
         }
         if (intact) {
           const hasWindow = !!safeCall(bar, "window");
-          const suppressForCC = ccHiddenActive && cfg.ccBehavior === "expand";
-          if (suppressForCC) {
-            if (!safeCall(rec.container, "isHidden")) {
-              safeCall(rec.container, "setHidden:", true);
-              rec.hiddenByCC = true;
-            }
-            return;
-          }
-          // Keep cached container visible even if temporarily windowless (Lock <-> Home transition)
-          // so the bar shows its ring immediately on frame 0 when re-attached.
           if (!hasWindow && !rec.inCC) {
             if (fromTimer) rec.windowless++;
+            applyVisibility(rec, computeShowRing(rec), reason || "fast_windowless");
             return;
           }
           rec.windowless = 0;
-          rec.hiddenByCC = false;
-          if (safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", false);
-          const state = readStatusData(bar, readCachedCellText(rec));
-          const tint = resolveTint(bar, null, null, null, rec);
-          renderWidget(rec, state, tint, rec.lastSize);
+          const wantRing = computeShowRing(rec);
+          applyVisibility(rec, wantRing, reason || "fast_sync");
+          if (wantRing) {
+            const state = readStatusData(bar, readCachedCellText(rec));
+            const tint = resolveTint(bar, null, null, null, rec);
+            renderWidget(rec, state, tint, rec.lastSize);
+          }
           return;
         }
       }
 
       const host = (responds(bar, "foregroundView") ? safeCall(bar, "foregroundView") : null) || bar;
       if (!rec.container || !equalObj(rec.host, host)) {
-        if (rec.container) restoreBarViews(rec);
+        if (rec.container) restoreBarViews(rec, "host_rebuilt");
         const w = createWidget(host);
         rec.host = host;
         rec.container = w.container;
@@ -1275,32 +1288,24 @@
         rec.expanded = true;
         rec.classified = true;
         if (cfg.ccBehavior === "expand") {
-          restoreBarViews(rec);
+          restoreBarViews(rec, "cc_expanded_fallback");
           return;
         }
       }
 
       const hasWindow = !!win;
-      const suppressForCC = ccHiddenActive && cfg.ccBehavior === "expand";
+      rec.hasContent = !!(ctx.anyVisible && (hasWindow || rec.inCC || rec.lastFrameKey));
       if (!ctx.anyVisible) {
-        if (!safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
+        applyVisibility(rec, false, "no_glyphs");
         if (fromTimer) rec.windowless = hasWindow ? 0 : rec.windowless + 1;
-        return;
-      }
-      if (suppressForCC) {
-        if (!safeCall(rec.container, "isHidden")) {
-          safeCall(rec.container, "setHidden:", true);
-          rec.hiddenByCC = true;
-        }
         return;
       }
       if (!hasWindow && !rec.inCC) {
         if (fromTimer) rec.windowless++;
-        if (!rec.lastFrameKey && !safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
+        applyVisibility(rec, computeShowRing(rec), "windowless");
         return;
       }
       rec.windowless = 0;
-      rec.hiddenByCC = false;
 
       const state = readStatusData(bar, ctx.stockCellText);
       const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
@@ -1327,12 +1332,12 @@
         safeCall(host, "bringSubviewToFront:", rec.container);
       }
 
-      if (safeCall(rec.container, "isHidden")) {
-        safeCall(rec.container, "setHidden:", false);
+      const wantRing = computeShowRing(rec);
+      applyVisibility(rec, wantRing, reason || "full_sync");
+      if (wantRing) {
         safeCall(host, "bringSubviewToFront:", rec.container);
+        renderWidget(rec, state, tint, sz);
       }
-
-      renderWidget(rec, state, tint, sz);
     } catch (e) {
       logOnce("syncErr", "syncBar failed: " + String(e).slice(0, 180));
     } finally {
@@ -1340,15 +1345,15 @@
     }
   }
 
-  function syncAllBars(fromTimer, discoverWindows, forceFullScan) {
+  function syncAllBars(fromTimer, discoverWindows, forceFullScan, reason) {
     if (discoverWindows || barRecords.length === 0) {
       try {
         const list = views("STUIStatusBar") || [];
-        for (let i = 0; i < list.length; i++) syncBar(list[i], fromTimer, !!forceFullScan);
+        for (let i = 0; i < list.length; i++) syncBar(list[i], fromTimer, !!forceFullScan, reason);
       } catch (_) {}
     } else {
       const list = barRecords.slice();
-      for (let i = 0; i < list.length; i++) syncBar(list[i].bar, fromTimer, !!forceFullScan);
+      for (let i = 0; i < list.length; i++) syncBar(list[i].bar, fromTimer, !!forceFullScan, reason);
     }
 
     if (fromTimer) {
@@ -1364,7 +1369,7 @@
         if (!hasWin) rec.windowless++;
         else rec.windowless = 0;
         if (rec.windowless >= 12) {
-          restoreBarViews(rec);
+          restoreBarViews(rec, "prune");
           if (rec.container) safeCall(rec.container, "removeFromSuperview");
         } else {
           kept.push(rec);
@@ -1416,19 +1421,22 @@
     }
   }
 
-  // ---------------- Async Debounced Flush (Zero Main-Thread Blocking) ----------------
+  // ---------------- Async Debounced Flush (Generation-Guarded, Zero Main-Thread Blocking) ----------------
   function scheduleFlush(delaySec) {
-    if (flushScheduled) return;
-    flushScheduled = true;
+    if (scheduledFlushGen === stateGen) return;
+    scheduledFlushGen = stateGen;
+    const gen = stateGen;
     after(delaySec || 0.05, () => {
-      flushScheduled = false;
-      if (!active) {
-        pendingBars = [];
-        pendingColors = [];
-        pendingCCBars = [];
-        pendingFullGlobal = false;
+      if (scheduledFlushGen === gen) scheduledFlushGen = -1;
+      if (!active) return;
+
+      // If an authoritative state change occurred after this flush was queued, discard this stale
+      // callback without draining queues belonging to the newer generation, and enforce visibility.
+      if (gen !== stateGen) {
+        applyVisibilityAll("stale_flush_guard");
         return;
       }
+
       const colors = pendingColors;
       const bars = pendingBars;
       const ccBars = pendingCCBars;
@@ -1438,12 +1446,21 @@
       pendingCCBars = [];
       pendingFullGlobal = false;
 
+      // Reconcile authoritative CC state before applying any deferred update.
+      const liveCC = queryCCActive();
+      if (liveCC !== ccActive) {
+        ccActive = liveCC;
+        stateGen++;
+        applyVisibilityAll("flush_reconcile");
+        return;
+      }
+
       for (let i = 0; i < colors.length; i++) {
         const item = colors[i];
         if (!item || !item.bar) continue;
         const rec = getOrCreateRecord(item.bar);
         rec.styleColor = item.color;
-        syncBar(item.bar, false, false);
+        syncBar(item.bar, false, false, "fg_color");
       }
       for (let i = 0; i < ccBars.length; i++) {
         syncBarsUnderView(ccBars[i], 0);
@@ -1455,10 +1472,10 @@
           const rec = getOrCreateRecord(item.bar);
           rec.styleColor = null;
         }
-        syncBar(item.bar, false, false);
+        syncBar(item.bar, false, false, item.clearStyle ? "style_attr" : "data_update");
       }
       if (doGlobal) {
-        syncAllBars(false, false, false);
+        syncAllBars(false, false, false, "global_flush");
       }
     });
   }
@@ -1487,23 +1504,13 @@
   cfg = readPrefs();
 
   // Only low-frequency, event-driven hooks — NO layoutSubviews / applyStyleAttributes: / hitTest:.
-  // Drawing & tree walks stay async via after(); only tiny single-property visibility guards run inline.
+  // Drawing & tree walks stay async via after(); inline callbacks ONLY call applyVisibility on cached refs.
   const hData = installHook("STUIStatusBar", "_updateWithAggregatedData:", (self, orig) => {
     orig();
     if (!active) return;
     const rec = findRecordForBar(self);
-    if (rec) {
-      rehideCachedGlyphs(rec);
-      if (
-        !(ccHiddenActive && cfg.ccBehavior === "expand") &&
-        !(rec.expanded && cfg.ccBehavior === "expand") &&
-        rec.container &&
-        rec.lastFrameKey &&
-        rec.hiddenViews.length > 0 &&
-        safeCall(rec.container, "isHidden")
-      ) {
-        safeCall(rec.container, "setHidden:", false);
-      }
+    if (rec && rec.hiddenViews.length > 0) {
+      applyVisibility(rec, computeShowRing(rec), "data_inline");
     }
     scheduleBarSync(self, false);
   });
@@ -1520,86 +1527,111 @@
     scheduleColorSync(self, color);
   });
 
-  // Control Center: synchronously hide ring on prepareForPresentation (single property write, no tree walk)
-  // so no ghosted ring peeks under the native battery during pull-down.
-  const hCCPrep = installHook("CCUIStatusBar", "prepareForPresentation", (self, orig) => {
+  // Authoritative Control Center presentation state machine (0=dismissed, 1=presenting, 2=presented, 3=dismissing).
+  const hCCState = installHook("CCUIMainViewController", "setPresentationState:", (self, orig, state) => {
+    ccMainVC = self;
     const res = orig();
-    if (active) {
-      if (cfg.ccBehavior === "expand") hideAllContainersForCC();
-      else scheduleCCPrepare(self);
+    if (!active) return res;
+    const nextCC = Number(state) !== 0;
+    if (nextCC !== ccActive) {
+      ccActive = nextCC;
+      const g = ++stateGen;
+      applyVisibilityAll(nextCC ? "cc_state_" + Number(state) : "cc_state_0");
+      if (!nextCC) {
+        scheduleGlobalSync();
+      } else {
+        after(0.8, () => {
+          if (!active || g !== stateGen) return;
+          const liveCC = queryCCActive();
+          if (liveCC !== ccActive) {
+            ccActive = liveCC;
+            stateGen++;
+            applyVisibilityAll("cc_timeout_reconcile");
+          }
+        });
+      }
     }
     return res;
   });
 
-  function onCCDismissed() {
-    if (!active) return;
-    restoreContainersAfterCC();
-    scheduleGlobalSync();
-  }
-
   const hCCDismiss = installHook("CCUIMainViewController", "_endDismissalWithUUID:animated:", (self, orig) => {
+    ccMainVC = self;
     const res = orig();
-    onCCDismissed();
+    if (!active) return res;
+    ccActive = false;
+    stateGen++;
+    applyVisibilityAll("cc_end_dismiss");
+    scheduleGlobalSync();
     return res;
   });
 
-  const hCCCleanup = installHook("CCUIOverlayStatusBarPresentationProvider", "cleanupForDismissal", (self, orig) => {
+  // Only discover CC compact bar in keep-right mode (never mutates ccActive!).
+  const hCCPrep = installHook("CCUIStatusBar", "prepareForPresentation", (self, orig) => {
     const res = orig();
-    onCCDismissed();
+    if (active && cfg.ccBehavior === "keep") scheduleCCPrepare(self);
     return res;
   });
 
-  const hasCCHooks = hCCPrep || hCCDismiss || hCCCleanup;
+  const hasCCHooks = hCCState || hCCDismiss || hCCPrep;
 
   function syncCCRecords(forceFullScan) {
     const list = barRecords.slice();
     for (let i = 0; i < list.length; i++) {
-      if (list[i].inCC) syncBar(list[i].bar, false, !!forceFullScan);
+      if (list[i].inCC) syncBar(list[i].bar, false, !!forceFullScan, "cc_sync");
     }
   }
 
   onPrefs(() => {
     cfg = readPrefs();
-    ccHiddenActive = false;
+    ccActive = queryCCActive();
+    stateGen++;
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
     }
-    syncAllBars(false, true, true);
+    syncAllBars(false, true, true, "prefs");
     syncCCRecords(true);
     syncLSGrabber(active && cfg.hideLSGrabber);
   });
 
   onSwitch((on) => {
     active = !!on;
-    ccHiddenActive = false;
+    stateGen++;
     if (!active) {
+      ccActive = false;
       pendingBars = [];
       pendingColors = [];
       pendingCCBars = [];
       pendingFullGlobal = false;
-      for (let i = 0; i < barRecords.length; i++) restoreBarViews(barRecords[i]);
+      for (let i = 0; i < barRecords.length; i++) restoreBarViews(barRecords[i], "switch_off");
       restoreGrabbers();
       return;
     }
     cfg = readPrefs();
+    ccActive = queryCCActive();
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
     }
-    syncAllBars(false, true, true);
+    syncAllBars(false, true, true, "switch_on");
     syncCCRecords(true);
     syncLSGrabber(cfg.hideLSGrabber);
   });
 
   // Initial pass + lightweight 5s refresh (window discovery only every 15s; jinsb rests every() while display is off).
-  syncAllBars(false, true, true);
+  syncAllBars(false, true, true, "startup");
   syncLSGrabber(active && cfg.hideLSGrabber);
   every(5.0, () => {
     if (!active) return;
+    const liveCC = queryCCActive();
+    if (liveCC !== ccActive) {
+      ccActive = liveCC;
+      stateGen++;
+      applyVisibilityAll("timer_cc_reconcile");
+    }
     timerTick++;
     const discover = barRecords.length === 0 || timerTick % 3 === 0;
-    syncAllBars(true, discover, false);
+    syncAllBars(true, discover, false, "timer");
     if (cfg.hideLSGrabber && (hiddenGrabbers.length === 0 || timerTick % 3 === 0)) {
       syncLSGrabber(true);
     }

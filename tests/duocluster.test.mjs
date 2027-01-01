@@ -717,7 +717,17 @@ function createJinsbHarness(opts = {}) {
     });
   }
 
-  const ccVC = makeObj("CCUIMainViewController", {});
+  const ccVCProps = { presentationState: 0 };
+  const ccVC = makeObj(
+    "CCUIMainViewController",
+    {
+      presentationState: () => ccVCProps.presentationState,
+      "setPresentationState:": (st) => {
+        ccVCProps.presentationState = st;
+      },
+    },
+    ccVCProps
+  );
 
   function triggerCCPrepare(ccStatusBar) {
     const fn = hooks.get("CCUIStatusBar|prepareForPresentation");
@@ -725,16 +735,23 @@ function createJinsbHarness(opts = {}) {
     fn(wrap(ccStatusBar), () => {});
   }
 
+  function triggerCCState(nextState) {
+    const fn = hooks.get("CCUIMainViewController|setPresentationState:");
+    assert.ok(fn, "CCUIMainViewController setPresentationState: hook must be installed");
+    fn(
+      wrap(ccVC),
+      () => {
+        ccVCProps.presentationState = nextState;
+      },
+      nextState
+    );
+  }
+
   function triggerCCDismiss(animated = true) {
     const fn = hooks.get("CCUIMainViewController|_endDismissalWithUUID:animated:");
     assert.ok(fn, "CC end dismissal hook must be installed");
+    ccVCProps.presentationState = 0;
     fn(wrap(ccVC), () => {}, null, animated);
-  }
-
-  function triggerCCCleanup() {
-    const fn = hooks.get("CCUIOverlayStatusBarPresentationProvider|cleanupForDismissal");
-    assert.ok(fn, "CC cleanupForDismissal hook must be installed");
-    fn(wrap(makeObj("CCUIOverlayStatusBarPresentationProvider", {})), () => {});
   }
 
   function fireEveryTicks(count = 1) {
@@ -800,8 +817,8 @@ function createJinsbHarness(opts = {}) {
     triggerFgColor,
     triggerStyleUpdate,
     triggerCCPrepare,
+    triggerCCState,
     triggerCCDismiss,
-    triggerCCCleanup,
     fireEveryTicks,
     fireAfterTimers,
     setPrefs,
@@ -1153,20 +1170,32 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
   assert.equal(h.errors.length, 0);
   assert.ok(h.logs.some((l) => l.includes("cc")), "startup log should report CC hooks installed");
 
-  // 1) In default expand mode, prepareForPresentation SYNCHRONOUSLY hides mainContainer (zero pull-down ghosting)
+  // 1) Spurious prepareForPresentation (e.g. Lock Screen / prewarm) in expand mode must NOT hide ring or leave blank!
   const mainContainer = h.getContainer(mainBar.fg);
   assert.equal(mainContainer.__props.hidden, false);
   h.triggerCCPrepare(ccStatusBar);
-  assert.equal(mainContainer.__props.hidden, true, "prepareForPresentation must synchronously hide ring before frame 1");
+  assert.equal(mainContainer.__props.hidden, false, "unpaired prepareForPresentation must NOT hide ring");
+  assert.ok(mainBar.stockViews.every((v) => v.__props.hidden === true));
 
-  // 2) Dismissal synchronously restores mainContainer and re-hides any re-shown stock glyph on mainBar
+  // 2) Authoritative setPresentationState:1 atomically hides ring AND restores native glyphs (invariant holds!)
+  h.triggerCCState(1);
+  assert.equal(mainContainer.__props.hidden, true, "CC presenting must hide ring");
+  assert.ok(
+    mainBar.stockViews.every((v) => v.__props.hidden === false),
+    "invariant: hiding ring MUST restore native views (never both hidden)"
+  );
+
+  // 3) Authoritative setPresentationState:0 / dismissal atomically restores ring AND hides native glyphs
   mainBar.stockViews[1].__methods["setHidden:"](false);
   h.triggerCCDismiss(true);
   assert.equal(mainContainer.__props.hidden, false, "dismissal must immediately restore ring");
-  assert.equal(mainBar.stockViews[1].__props.hidden, true, "dismissal must immediately re-hide stock glyph");
+  assert.ok(
+    mainBar.stockViews.every((v) => v.__props.hidden === true),
+    "invariant: showing ring MUST hide all native views"
+  );
   h.fireAfterTimers();
 
-  // 3) In keep-right mode, prepareForPresentation discovers compactTrailingBar and aligns screen CX identically with mainBar
+  // 4) In keep-right mode, prepareForPresentation discovers compactTrailingBar and aligns screen CX identically with mainBar
   h.setPrefs({ ccBehavior: "保持三合一右对齐 / Keep Ring Right" });
   h.triggerCCPrepare(ccStatusBar);
   h.fireAfterTimers();
@@ -1187,7 +1216,7 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
     `compact screen CX (${compactScreenCX}) must match main CX (${mainScreenCX})`
   );
 
-  // 4) Switching back to expand mode restores expandedBar native glyphs and keeps main/compact tint isolated
+  // 5) Switching back to expand mode restores expandedBar native glyphs and keeps main/compact tint isolated
   h.setPrefs({ ccBehavior: "展开还原原生 / Expand to Stock" });
   assert.equal(leftSim.__props.hidden, false);
   assert.equal(carrier.__props.hidden, false);
@@ -1385,41 +1414,68 @@ test("14. Screen-absolute X anchor stays identical across Home, Lock, and App wh
   assert.equal(freshBatt.__props.hidden, true, "newly inserted stock glyph must be caught via subview count check");
 });
 
-test("15. CC dismissal re-hides stock glyphs even after cleanupForDismissal, and Lock <-> Home bars keep independent visibility", () => {
+test("15. Visibility state machine enforces ringHidden !== nativeHidden, guards stale async flushes via gen, and logs transitions", () => {
   const h = createJinsbHarness();
   const homeBar = h.makeStatusBar({ battery: 82, dualSimView: true });
   const lockBar = h.makeStatusBar({ battery: 82, dualSimView: true });
-  const ccStatusBar = h.makeViewObj("CCUIStatusBar", { frame: [0, 0, 402, 54] });
 
   h.state.bars.push(homeBar.bar, lockBar.bar);
   h.start();
 
   const cHome = h.getContainer(homeBar.fg);
   const cLock = h.getContainer(lockBar.fg);
-  assert.equal(cHome.__props.hidden, false);
-  assert.equal(cLock.__props.hidden, false);
 
-  // 1) CC open -> cleanupForDismissal -> iOS resets native battery hidden=NO -> _endDismissalWithUUID:animated:
+  function assertInvariant(bar, container, label) {
+    const ringHidden = container.__props.hidden;
+    for (const sv of bar.stockViews) {
+      assert.notEqual(
+        sv.__props.hidden,
+        ringHidden,
+        `${label}: invariant violated (ringHidden=${ringHidden}, ${sv.__class}.hidden=${sv.__props.hidden})`
+      );
+    }
+  }
+
+  assertInvariant(homeBar, cHome, "startup home");
+  assertInvariant(lockBar, cLock, "startup lock");
+
+  // 1) Stale async flush queued before CC opens must NOT overwrite CC state
   const pathsBefore = h.stats.setPathCalls;
-  h.triggerCCPrepare(ccStatusBar);
+  homeBar.dataState.battery = 77;
+  h.triggerDataUpdate(homeBar.bar); // queues flush at gen N
+  h.triggerCCState(1); // advances stateGen to N+1 and atomically shows native / hides ring
   assert.equal(cHome.__props.hidden, true);
-  h.triggerCCCleanup();
-  // Simulate iOS re-showing native battery and hiding ring right before _endDismissalWithUUID:animated:
-  homeBar.stockViews[2].__methods["setHidden:"](false);
-  cHome.__methods["setHidden:"](true);
-  h.triggerCCDismiss(true);
+  assertInvariant(homeBar, cHome, "cc open");
+  assertInvariant(lockBar, cLock, "cc open lock");
 
-  assert.equal(homeBar.stockViews[2].__props.hidden, true, "_endDismissalWithUUID:animated: must synchronously re-hide native battery");
-  assert.equal(cHome.__props.hidden, false, "_endDismissalWithUUID:animated: must synchronously restore ringView");
-  assert.equal(h.stats.setPathCalls, pathsBefore, "dismissal hooks must perform zero synchronous redraws");
+  // Firing stale queued after() must NOT re-show ring while CC is active
+  h.fireAfterTimers();
+  assert.equal(cHome.__props.hidden, true, "stale flush must NOT override active CC state");
+  assertInvariant(homeBar, cHome, "after stale flush");
+
+  // 2) Dismissing CC atomically restores ring and hides native glyphs with zero synchronous redraw
+  homeBar.stockViews[2].__methods["setHidden:"](false);
+  h.triggerCCState(0);
+  h.triggerCCDismiss(true);
+  assert.equal(cHome.__props.hidden, false);
+  assertInvariant(homeBar, cHome, "after cc dismiss");
+  assert.equal(h.stats.setPathCalls, pathsBefore, "CC state/dismiss hooks must perform zero synchronous redraws");
   h.fireAfterTimers();
 
-  // 2) Lock <-> Home transition: detaching homeBar from window and ticking timer must NOT hide cHome
+  // 3) Lock <-> Home transition: detaching homeBar from window and ticking timer preserves invariant and keeps ring ready
   homeBar.bar.__props.window = null;
   h.fireEveryTicks(3);
-  assert.equal(cHome.__props.hidden, false, "temporarily windowless Home bar must keep its ring ready for instant unlock");
-  assert.equal(cLock.__props.hidden, false, "Lock bar visibility must remain independent");
+  assert.equal(cHome.__props.hidden, false, "temporarily windowless Home bar must keep its ring ready");
+  assertInvariant(homeBar, cHome, "windowless home");
+  assertInvariant(lockBar, cLock, "active lock");
+
+  // 4) Diagnostic transition logs emitted in expected format
+  assert.ok(
+    h.logs.some((l) => /vis \| .+ \| cc=[01] \| bar=\d+ \| showRing=[01]/.test(l)),
+    "diagnostic visibility transition logs must be emitted"
+  );
 });
+
 
 
 
