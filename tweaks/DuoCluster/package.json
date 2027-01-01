@@ -1,0 +1,99 @@
+{
+  "id": "com.antigravity.duocluster",
+  "name": "DuoCluster",
+  "version": "1.0.0",
+  "author": "Antigravity",
+  "section": "Status Bar",
+  "only": "bar",
+  "description": "将 iPhone Duo 的电量/网络/信号三合一状态栏移植到直板 iPhone（适配 iPhone 17 Pro / iOS 27，支持双卡、5G/LTE、充电闪电与亮暗自适应）。",
+  "prefs": [
+    {
+      "kind": "note",
+      "title": "需 jinsb 1.0.11+（推荐 2.x）。修改设置后实时生效，关闭插件或退出 jinsb 会自动恢复原生状态栏。"
+    },
+    {
+      "key": "showPercent",
+      "title": "显示电量百分比 / Show %",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "showBolt",
+      "title": "充电时显示闪电 / Charging Bolt",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "showCellType",
+      "title": "无 Wi-Fi 时显示 5G/LTE / Cellular Type",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "simMode",
+      "title": "双卡信号源 / Dual SIM",
+      "kind": "choice",
+      "default": "主卡优先 / Primary",
+      "options": [
+        "主卡优先 / Primary",
+        "副卡优先 / Secondary",
+        "取较强信号 / Strongest"
+      ]
+    },
+    {
+      "key": "colorMode",
+      "title": "颜色模式 / Color",
+      "kind": "choice",
+      "default": "自适应 / Auto",
+      "options": [
+        "自适应 / Auto",
+        "纯白 / White",
+        "纯黑 / Black",
+        "自定义 / Custom"
+      ]
+    },
+    {
+      "key": "customColor",
+      "title": "自定义十六进制色 (RRGGBB 或 AARRGGBB)",
+      "kind": "text",
+      "default": "FFFFFF"
+    },
+    {
+      "key": "scale",
+      "title": "缩放大小 / Scale (%)",
+      "kind": "slider",
+      "default": 100,
+      "min": 60,
+      "max": 160,
+      "step": 5
+    },
+    {
+      "key": "offsetX",
+      "title": "水平微调 / Offset X (pt)",
+      "kind": "slider",
+      "default": 0,
+      "min": -30,
+      "max": 30,
+      "step": 1
+    },
+    {
+      "key": "offsetY",
+      "title": "垂直微调 / Offset Y (pt)",
+      "kind": "slider",
+      "default": 0,
+      "min": -20,
+      "max": 20,
+      "step": 1
+    },
+    {
+      "key": "hideLSGrabber",
+      "title": "隐藏锁屏右上角控制中心横条 / Hide LS Bar",
+      "kind": "switch",
+      "default": false
+    },
+    {
+      "kind": "note",
+      "title": "电量环色规：充电=绿色，低电量模式=黄色，≤20%=红色，其余跟随系统亮暗。缩放 100% 约 24–26pt；向右/向上为正方向。"
+    }
+  ]
+}

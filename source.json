@@ -1,0 +1,5 @@
+{
+  "name": "DuoCluster Source",
+  "description": "将 iPhone Duo 三合一状态栏移植到直板 iPhone 的 jinsb 2.x 插件源（适配 iPhone 17 Pro / iOS 27）。",
+  "icon": "icon.png"
+}

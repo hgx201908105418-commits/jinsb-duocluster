@@ -1,0 +1,19 @@
+{
+ "name": "DuoCluster Source",
+ "description": "将 iPhone Duo 三合一状态栏移植到直板 iPhone 的 jinsb 2.x 插件源（适配 iPhone 17 Pro / iOS 27）。",
+ "packages": [
+  {
+   "id": "com.antigravity.duocluster",
+   "name": "DuoCluster",
+   "version": "1.0.0",
+   "author": "Antigravity",
+   "description": "将 iPhone Duo 的电量/网络/信号三合一状态栏移植到直板 iPhone（适配 iPhone 17 Pro / iOS 27，支持双卡、5G/LTE、充电闪电与亮暗自适应）。",
+   "section": "Status Bar",
+   "only": "bar",
+   "file": "packages/com.antigravity.duocluster-1.0.0.json",
+   "sha256": "70ed7f758016b2fd201d305bff4e0e8c4e3c3f3ea5abcb17add2811aa49a2a48",
+   "icon": "icons/com.antigravity.duocluster.png"
+  }
+ ],
+ "icon": "icon.png"
+}

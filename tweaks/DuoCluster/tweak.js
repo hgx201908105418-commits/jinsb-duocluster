@@ -1,0 +1,1199 @@
+// DuoCluster 1.0.0 — jinsb 2.x SpringBoard script tweak.
+// Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
+// center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
+// Built strictly for jinsb's Script.m Objective-C bridge:
+//   - No direct Proxy identity comparison / Map keys (uses isEqual: + DUO_TAG)
+//   - CGPath / CGColor passed opaquely as JSPtr (safe on A19 Pro MTE, jinsb 1.0.11+)
+//   - respondsToSelector: checked & cached before optional getters (fixes Issue #65)
+//   - CIColor luminance calculation instead of UIColor getRed:green:blue:alpha:
+//   - Diff-keyed redraws & CATransaction disabled actions (low CPU, Issue #99)
+//   - Full whenGone() & onSwitch(false) restoration
+
+(() => {
+  "use strict";
+
+  const VERSION = "1.0.0";
+  const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
+  const DUO_TAG = 0x44554f31; // "DUO1"
+  const DESIGN_SIZE = 436.0;
+  const DESIGN_CX = 237.0;
+  const DESIGN_CY = 211.0;
+  const RING_RADIUS = 163.0;
+  const RING_WIDTH = 26.0;
+  const WIFI_WIDTH = 21.0;
+  const DOT_RADIUS = 18.0;
+  const DOT_X = [143, 202, 272, 331];
+  const DOT_Y = [342, 372, 372, 342];
+  const ARC_START = 151.5;
+  const ARC_END = 388.5;
+  const ARC_SWEEP = 237.0;
+  const RIGHT_REGION_RATIO = 0.52;
+  const MAX_WALK_DEPTH = 8;
+
+  // Fallback mapping when stock cellular type string isn't visible.
+  const CELL_TYPE_MAP = {
+    1: "1x",
+    2: "GPRS",
+    3: "E",
+    4: "3G",
+    5: "4G",
+    6: "LTE",
+    7: "LTE+",
+    8: "5GE",
+    9: "LTE-A",
+    10: "5G",
+    11: "5G+",
+    12: "5G UW",
+    13: "5G UC",
+    14: "5GA",
+  };
+  const CELL_TEXT_RE = /^(5G(?:[A+]|(?:\s?(?:UW|UC)))?|LTE(?:[+-]?A?)?|4G\+?|3G|2G|E|GPRS|1x|SOS)$/i;
+
+  const seenLogs = new Set();
+  const classCache = new Map();
+  const respondsCache = new Map();
+  const darkCache = new Map();
+
+  let active = true;
+  let cfg = null;
+  let barRecords = [];
+  let hiddenGrabbers = [];
+  let cachedStyleColor = null;
+  let cachedStyleSeq = 0;
+  let colorSeq = 0;
+  let lastStyleAt = 0;
+  let styleTrailingPending = false;
+  let lastKnownState = {
+    pct: 100,
+    charging: false,
+    lowPower: false,
+    wifi: -1,
+    cellBars: 0,
+    cellType: 0,
+    cellText: "",
+    airplane: false,
+    hasData: false,
+  };
+
+  function DEG(d) {
+    return (d * Math.PI) / 180.0;
+  }
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  function logOnce(key, msg) {
+    if (seenLogs.has(key)) return;
+    seenLogs.add(key);
+    try {
+      log(LOG_PREFIX + msg);
+    } catch (_) {}
+  }
+
+  function safeClass(name) {
+    if (classCache.has(name)) return classCache.get(name);
+    let c = null;
+    try {
+      c = cls(name) || null;
+    } catch (_) {
+      c = null;
+    }
+    classCache.set(name, c);
+    return c;
+  }
+
+  function safeCall(obj, sel, ...args) {
+    if (!obj) return null;
+    try {
+      return obj.call(sel, ...args);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function getClassName(obj) {
+    if (!obj) return "";
+    try {
+      const k = obj.call("class");
+      return k ? String(k) : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function responds(obj, sel) {
+    if (!obj) return false;
+    const cn = getClassName(obj);
+    const cacheKey = cn ? cn + "|" + sel : "";
+    if (cacheKey && respondsCache.has(cacheKey)) return respondsCache.get(cacheKey);
+    let ok = false;
+    try {
+      ok = !!obj.call("respondsToSelector:", sel);
+    } catch (_) {
+      ok = false;
+    }
+    if (cacheKey) respondsCache.set(cacheKey, ok);
+    return ok;
+  }
+
+  function equalObj(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    try {
+      return safeCall(a, "isEqual:", b) === true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function containsObj(list, target) {
+    for (let i = 0; i < list.length; i++) {
+      if (equalObj(list[i], target)) return true;
+    }
+    return false;
+  }
+
+  function registerGone(obj, sel, arg) {
+    if (!obj) return;
+    try {
+      whenGone(obj, sel, arg);
+    } catch (_) {}
+  }
+
+  function installHook(className, sel, fn) {
+    try {
+      if (!safeClass(className)) return false;
+      return !!hook(className, sel, fn);
+    } catch (e) {
+      logOnce("hook:" + className + ":" + sel, "hook failed " + className + "." + sel + " (" + String(e) + ")");
+      return false;
+    }
+  }
+
+  // ---------------- Preferences ----------------
+  function parseBool(key, def) {
+    const raw = pref(key);
+    if (raw === null || raw === undefined || raw === "") return def;
+    if (typeof raw === "boolean") return raw;
+    if (typeof raw === "number") return raw !== 0;
+    const s = String(raw).toLowerCase();
+    if (s === "true" || s === "1" || s === "yes") return true;
+    if (s === "false" || s === "0" || s === "no") return false;
+    return def;
+  }
+
+  function parseNumber(key, def, lo, hi) {
+    const raw = pref(key);
+    if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") return def;
+    const n = Number(raw);
+    return Number.isFinite(n) ? clamp(n, lo, hi) : def;
+  }
+
+  function parseHexColor(raw) {
+    const fallback = [1, 1, 1, 1];
+    if (typeof raw !== "string") return fallback;
+    const h = raw.trim().replace(/^#/, "");
+    if (!/^[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(h)) return fallback;
+    const val = parseInt(h, 16);
+    if (h.length === 8) {
+      return [((val >>> 16) & 0xff) / 255, ((val >>> 8) & 0xff) / 255, (val & 0xff) / 255, ((val >>> 24) & 0xff) / 255];
+    }
+    return [((val >>> 16) & 0xff) / 255, ((val >>> 8) & 0xff) / 255, (val & 0xff) / 255, 1.0];
+  }
+
+  function readPrefs() {
+    const simRaw = String(pref("simMode") || "");
+    let simMode = "primary";
+    if (simRaw.indexOf("Secondary") >= 0 || simRaw.indexOf("副卡") >= 0) simMode = "secondary";
+    else if (simRaw.indexOf("Strongest") >= 0 || simRaw.indexOf("较强") >= 0) simMode = "strongest";
+
+    const colorRaw = String(pref("colorMode") || "");
+    let colorMode = "auto";
+    if (colorRaw.indexOf("White") >= 0 || colorRaw.indexOf("纯白") >= 0) colorMode = "white";
+    else if (colorRaw.indexOf("Black") >= 0 || colorRaw.indexOf("纯黑") >= 0) colorMode = "black";
+    else if (colorRaw.indexOf("Custom") >= 0 || colorRaw.indexOf("自定义") >= 0) colorMode = "custom";
+
+    const customHex = String(pref("customColor") || "FFFFFF");
+    return {
+      showPercent: parseBool("showPercent", true),
+      showBolt: parseBool("showBolt", true),
+      showCellType: parseBool("showCellType", true),
+      simMode,
+      colorMode,
+      customHex,
+      customRGBA: parseHexColor(customHex),
+      scale: parseNumber("scale", 100, 60, 160) / 100.0,
+      offsetX: parseNumber("offsetX", 0, -30, 30),
+      offsetY: parseNumber("offsetY", 0, -20, 20),
+      hideLSGrabber: parseBool("hideLSGrabber", false),
+    };
+  }
+
+  // ---------------- Color Helpers ----------------
+  function makeColor(r, g, b, a) {
+    const UIColor = safeClass("UIColor");
+    if (!UIColor) return null;
+    return safeCall(UIColor, "colorWithRed:green:blue:alpha:", r, g, b, a);
+  }
+
+  function makeWhite(w, a) {
+    const UIColor = safeClass("UIColor");
+    if (!UIColor) return null;
+    return safeCall(UIColor, "colorWithWhite:alpha:", w, a);
+  }
+
+  function colorKey(uiColor) {
+    if (!uiColor) return "null";
+    try {
+      return String(uiColor);
+    } catch (_) {
+      return "obj";
+    }
+  }
+
+  // Never call UIColor getRed:green:blue:alpha: (out-pointers are unsupported in JS).
+  function isColorDark(uiColor) {
+    if (!uiColor) return false;
+    const key = colorKey(uiColor);
+    if (darkCache.has(key)) return darkCache.get(key);
+
+    let dark = false;
+    let resolved = false;
+    const CIColor = safeClass("CIColor");
+    if (CIColor) {
+      const alloc = safeCall(CIColor, "alloc");
+      const ci = alloc ? safeCall(alloc, "initWithColor:", uiColor) : null;
+      if (ci && responds(ci, "red") && responds(ci, "green") && responds(ci, "blue")) {
+        const r = Number(safeCall(ci, "red"));
+        const g = Number(safeCall(ci, "green"));
+        const b = Number(safeCall(ci, "blue"));
+        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+          dark = 0.299 * r + 0.587 * g + 0.114 * b < 0.5;
+          resolved = true;
+        }
+      }
+    }
+
+    if (!resolved) {
+      const mRgb = key.match(/ColorSpace\S*\s+([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)(?:\s+([\d.eE+-]+))?/);
+      if (mRgb) {
+        const r = Number(mRgb[1]);
+        const g = Number(mRgb[2]);
+        const b = Number(mRgb[3]);
+        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+          dark = 0.299 * r + 0.587 * g + 0.114 * b < 0.5;
+          resolved = true;
+        }
+      } else {
+        const mGray = key.match(/Gray\w*\s+([\d.eE+-]+)(?:\s+([\d.eE+-]+))?/);
+        if (mGray) {
+          const w = Number(mGray[1]);
+          if (Number.isFinite(w)) {
+            dark = w < 0.5;
+            resolved = true;
+          }
+        }
+      }
+    }
+
+    if (darkCache.size > 64) darkCache.clear();
+    darkCache.set(key, dark);
+    return dark;
+  }
+
+  function resolveTint(bar, sigColor, rightLblColor, anyLblColor, rec) {
+    if (cfg.colorMode === "white") return makeWhite(1, 1);
+    if (cfg.colorMode === "black") return makeWhite(0, 1);
+    if (cfg.colorMode === "custom") {
+      const rgba = cfg.customRGBA;
+      return makeColor(rgba[0], rgba[1], rgba[2], rgba[3]);
+    }
+    const barFg = responds(bar, "foregroundColor") ? safeCall(bar, "foregroundColor") : null;
+    const latestStyle =
+      cachedStyleSeq > (rec.styleSeq || 0)
+        ? cachedStyleColor || rec.styleColor
+        : rec.styleColor || cachedStyleColor;
+    return sigColor || rightLblColor || latestStyle || barFg || anyLblColor || makeWhite(1, 1);
+  }
+
+  function resolveBatteryColor(state, activeColor) {
+    if (state.charging) return makeColor(52 / 255, 199 / 255, 89 / 255, 1.0);
+    if (state.lowPower) return makeColor(255 / 255, 204 / 255, 0 / 255, 1.0);
+    if (state.pct <= 20) return makeColor(255 / 255, 59 / 255, 48 / 255, 1.0);
+    return activeColor;
+  }
+
+  // ---------------- Status Data ----------------
+  function extractCellular(entry) {
+    if (!entry) return { enabled: false, bars: 0, type: 0 };
+    const enabled = responds(entry, "isEnabled") ? !!safeCall(entry, "isEnabled") : false;
+    if (!enabled) return { enabled: false, bars: 0, type: 0 };
+    const rawBars = responds(entry, "displayValue") ? Number(safeCall(entry, "displayValue")) : 0;
+    const rawType = responds(entry, "type") ? Number(safeCall(entry, "type")) : 0;
+    return {
+      enabled: true,
+      bars: Number.isFinite(rawBars) ? clamp(Math.round(rawBars), 0, 4) : 0,
+      type: Number.isFinite(rawType) ? Math.round(rawType) : 0,
+    };
+  }
+
+  function readLowPowerMode() {
+    const procCls = safeClass("NSProcessInfo");
+    if (!procCls) return false;
+    const proc = safeCall(procCls, "processInfo");
+    if (!proc) return false;
+    if (responds(proc, "isLowPowerModeEnabled")) return !!safeCall(proc, "isLowPowerModeEnabled");
+    return false;
+  }
+
+  function readStatusData(bar, stockCellText) {
+    let data = null;
+    if (responds(bar, "currentData")) data = safeCall(bar, "currentData");
+    if (!data && responds(bar, "currentAggregatedData")) data = safeCall(bar, "currentAggregatedData");
+
+    const next = {
+      pct: lastKnownState.pct,
+      charging: lastKnownState.charging,
+      lowPower: readLowPowerMode(),
+      wifi: lastKnownState.wifi,
+      cellBars: lastKnownState.cellBars,
+      cellType: lastKnownState.cellType,
+      cellText: "",
+      airplane: lastKnownState.airplane,
+      hasData: lastKnownState.hasData,
+    };
+
+    if (data) {
+      next.hasData = true;
+      const batt = responds(data, "mainBatteryEntry") ? safeCall(data, "mainBatteryEntry") : null;
+      if (batt) {
+        const cap = responds(batt, "capacity") ? Number(safeCall(batt, "capacity")) : next.pct;
+        if (Number.isFinite(cap)) next.pct = clamp(Math.round(cap), 0, 100);
+        if (responds(batt, "state")) next.charging = Number(safeCall(batt, "state")) !== 0;
+        if (responds(batt, "saverModeActive") && safeCall(batt, "saverModeActive")) next.lowPower = true;
+      }
+
+      const wifiEntry = responds(data, "wifiEntry") ? safeCall(data, "wifiEntry") : null;
+      if (wifiEntry && responds(wifiEntry, "isEnabled")) {
+        if (safeCall(wifiEntry, "isEnabled")) {
+          const wv = responds(wifiEntry, "displayValue") ? Number(safeCall(wifiEntry, "displayValue")) : 0;
+          next.wifi = Number.isFinite(wv) ? clamp(Math.round(wv), 0, 3) : 0;
+        } else {
+          next.wifi = -1;
+        }
+      }
+
+      const airEntry = responds(data, "airplaneModeEntry") ? safeCall(data, "airplaneModeEntry") : null;
+      let air = false;
+      if (airEntry && responds(airEntry, "isEnabled")) air = !!safeCall(airEntry, "isEnabled");
+
+      const c1 = responds(data, "cellularEntry") ? extractCellular(safeCall(data, "cellularEntry")) : { enabled: false, bars: 0, type: 0 };
+      const c2 = responds(data, "secondaryCellularEntry")
+        ? extractCellular(safeCall(data, "secondaryCellularEntry"))
+        : { enabled: false, bars: 0, type: 0 };
+
+      let chosen = { enabled: false, bars: 0, type: 0 };
+      if (cfg.simMode === "secondary") {
+        chosen = c2.enabled ? c2 : c1.enabled ? c1 : chosen;
+      } else if (cfg.simMode === "strongest") {
+        if (c1.enabled && c2.enabled) chosen = c2.bars > c1.bars ? c2 : c1;
+        else chosen = c1.enabled ? c1 : c2.enabled ? c2 : chosen;
+      } else {
+        chosen = c1.enabled ? c1 : c2.enabled ? c2 : chosen;
+      }
+
+      next.cellBars = chosen.enabled ? chosen.bars : 0;
+      next.cellType = chosen.enabled ? chosen.type : 0;
+      // If cellular entry is enabled, clear airplane mode unless explicitly enabled.
+      if (chosen.enabled && !airEntry) air = false;
+      next.airplane = air;
+    }
+
+    if (stockCellText) next.cellText = stockCellText;
+    else if (next.cellType && CELL_TYPE_MAP[next.cellType]) next.cellText = CELL_TYPE_MAP[next.cellType];
+    else next.cellText = "";
+
+    lastKnownState = {
+      pct: next.pct,
+      charging: next.charging,
+      lowPower: next.lowPower,
+      wifi: next.wifi,
+      cellBars: next.cellBars,
+      cellType: next.cellType,
+      cellText: next.cellText,
+      airplane: next.airplane,
+      hasData: next.hasData,
+    };
+    return next;
+  }
+
+  // ---------------- Path Builders (436x436 Design Space) ----------------
+  function makeCoord(sz) {
+    const s = sz / DESIGN_SIZE;
+    const half = sz / 2.0;
+    return {
+      s,
+      X: (v) => half + (v - DESIGN_CX) * s,
+      Y: (v) => half + (v - DESIGN_CY) * s,
+    };
+  }
+
+  function makeArcPath(cx, cy, radius, a0Deg, a1Deg) {
+    const UIBezierPath = safeClass("UIBezierPath");
+    return safeCall(
+      UIBezierPath,
+      "bezierPathWithArcCenter:radius:startAngle:endAngle:clockwise:",
+      [cx, cy],
+      radius,
+      DEG(a0Deg),
+      DEG(a1Deg),
+      true
+    );
+  }
+
+  function combinePaths(paths) {
+    if (!paths || !paths.length) return null;
+    const base = paths[0];
+    for (let i = 1; i < paths.length; i++) {
+      safeCall(base, "appendPath:", paths[i]);
+    }
+    return base;
+  }
+
+  function makeCirclePath(cx, cy, radius) {
+    const UIBezierPath = safeClass("UIBezierPath");
+    return safeCall(UIBezierPath, "bezierPathWithOvalInRect:", [cx - radius, cy - radius, radius * 2, radius * 2]);
+  }
+
+  function makeWifiArcPath(which, c) {
+    const UIBezierPath = safeClass("UIBezierPath");
+    const p = safeCall(UIBezierPath, "bezierPath");
+    if (which === 1) {
+      safeCall(p, "moveToPoint:", [c.X(171), c.Y(194)]);
+      safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(304), c.Y(194)], [c.X(205), c.Y(160)], [c.X(269), c.Y(160)]);
+    } else {
+      safeCall(p, "moveToPoint:", [c.X(199), c.Y(224)]);
+      safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(277), c.Y(224)], [c.X(220), c.Y(203)], [c.X(256), c.Y(203)]);
+    }
+    return p;
+  }
+
+  function makeWifiDropPath(c) {
+    const UIBezierPath = safeClass("UIBezierPath");
+    const tp = safeCall(UIBezierPath, "bezierPath");
+    safeCall(tp, "moveToPoint:", [c.X(237), c.Y(238)]);
+    safeCall(tp, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(215), c.Y(255)], [c.X(223), c.Y(238)], [c.X(215), c.Y(247)]);
+    safeCall(tp, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(233), c.Y(279)], [c.X(215), c.Y(262)], [c.X(226), c.Y(273)]);
+    safeCall(tp, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(242), c.Y(279)], [c.X(236), c.Y(282)], [c.X(239), c.Y(282)]);
+    safeCall(tp, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(260), c.Y(255)], [c.X(249), c.Y(273)], [c.X(260), c.Y(262)]);
+    safeCall(tp, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(237), c.Y(238)], [c.X(260), c.Y(247)], [c.X(251), c.Y(238)]);
+    safeCall(tp, "closePath");
+    return tp;
+  }
+
+  function makeAirplanePath(c) {
+    const YA = (v) => c.Y(v - 18.0);
+    const UIBezierPath = safeClass("UIBezierPath");
+    const p = safeCall(UIBezierPath, "bezierPath");
+    safeCall(p, "moveToPoint:", [c.X(237), YA(143)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(225), YA(163)], [c.X(230), YA(143)], [c.X(226), YA(151)]);
+    safeCall(p, "addLineToPoint:", [c.X(221), YA(205)]);
+    safeCall(p, "addLineToPoint:", [c.X(165), YA(239)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(156), YA(257)], [c.X(157), YA(244)], [c.X(154), YA(251)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(174), YA(261)], [c.X(158), YA(263)], [c.X(166), YA(264)]);
+    safeCall(p, "addLineToPoint:", [c.X(221), YA(244)]);
+    safeCall(p, "addLineToPoint:", [c.X(220), YA(278)]);
+    safeCall(p, "addLineToPoint:", [c.X(196), YA(297)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(193), YA(311)], [c.X(191), YA(301)], [c.X(190), YA(307)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(207), YA(312)], [c.X(196), YA(315)], [c.X(202), YA(314)]);
+    safeCall(p, "addLineToPoint:", [c.X(237), YA(300)]);
+    safeCall(p, "addLineToPoint:", [c.X(267), YA(312)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(281), YA(311)], [c.X(272), YA(314)], [c.X(278), YA(315)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(278), YA(297)], [c.X(284), YA(307)], [c.X(283), YA(301)]);
+    safeCall(p, "addLineToPoint:", [c.X(254), YA(278)]);
+    safeCall(p, "addLineToPoint:", [c.X(253), YA(244)]);
+    safeCall(p, "addLineToPoint:", [c.X(300), YA(261)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(318), YA(257)], [c.X(308), YA(264)], [c.X(316), YA(263)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(309), YA(239)], [c.X(320), YA(251)], [c.X(317), YA(244)]);
+    safeCall(p, "addLineToPoint:", [c.X(253), YA(205)]);
+    safeCall(p, "addLineToPoint:", [c.X(249), YA(163)]);
+    safeCall(p, "addCurveToPoint:controlPoint1:controlPoint2:", [c.X(237), YA(143)], [c.X(248), YA(151)], [c.X(244), YA(143)]);
+    safeCall(p, "closePath");
+    return p;
+  }
+
+  function makeBoltPath(left, top, w, h) {
+    const UIBezierPath = safeClass("UIBezierPath");
+    const p = safeCall(UIBezierPath, "bezierPath");
+    safeCall(p, "moveToPoint:", [left + w * 0.60, top + h * 0.00]);
+    safeCall(p, "addLineToPoint:", [left + w * 0.05, top + h * 0.56]);
+    safeCall(p, "addLineToPoint:", [left + w * 0.44, top + h * 0.56]);
+    safeCall(p, "addLineToPoint:", [left + w * 0.34, top + h * 1.00]);
+    safeCall(p, "addLineToPoint:", [left + w * 0.95, top + h * 0.42]);
+    safeCall(p, "addLineToPoint:", [left + w * 0.54, top + h * 0.42]);
+    safeCall(p, "closePath");
+    return p;
+  }
+
+  function setLayerPath(layer, bezierPath) {
+    if (!layer) return;
+    if (!bezierPath) {
+      safeCall(layer, "setHidden:", true);
+      return;
+    }
+    const cgPath = safeCall(bezierPath, "CGPath");
+    if (cgPath) safeCall(layer, "setPath:", cgPath);
+    safeCall(layer, "setHidden:", false);
+  }
+
+  function setLayerStroke(layer, uiColor, lineWidth) {
+    if (!layer || !uiColor) return;
+    const cg = safeCall(uiColor, "CGColor");
+    if (cg) safeCall(layer, "setStrokeColor:", cg);
+    if (lineWidth !== undefined) safeCall(layer, "setLineWidth:", lineWidth);
+  }
+
+  function setLayerFill(layer, uiColor) {
+    if (!layer || !uiColor) return;
+    const cg = safeCall(uiColor, "CGColor");
+    if (cg) safeCall(layer, "setFillColor:", cg);
+  }
+
+  // ---------------- Widget Construction & Rendering ----------------
+  function removeOrphanContainers(host) {
+    const subs = safeCall(host, "subviews");
+    if (!subs || !subs.length) return;
+    for (let i = 0; i < subs.length; i++) {
+      const v = subs[i];
+      if (safeCall(v, "tag") === DUO_TAG) safeCall(v, "removeFromSuperview");
+    }
+  }
+
+  function createShapeLayer(parentLayer, isStroke) {
+    const CAShapeLayer = safeClass("CAShapeLayer");
+    const l = safeCall(CAShapeLayer, "layer");
+    safeCall(l, "setFillColor:", null);
+    safeCall(l, "setStrokeColor:", null);
+    if (isStroke) safeCall(l, "setLineCap:", "round");
+    safeCall(parentLayer, "addSublayer:", l);
+    return l;
+  }
+
+  function createLabel(parentView) {
+    const UILabel = safeClass("UILabel");
+    const lb = safeCall(UILabel, "new");
+    safeCall(lb, "setBackgroundColor:", safeCall(safeClass("UIColor"), "clearColor"));
+    safeCall(lb, "setTextAlignment:", 1); // NSTextAlignmentCenter
+    safeCall(lb, "setNumberOfLines:", 1);
+    safeCall(lb, "setAdjustsFontSizeToFitWidth:", true);
+    safeCall(lb, "setMinimumScaleFactor:", 0.55);
+    safeCall(lb, "setUserInteractionEnabled:", false);
+    safeCall(parentView, "addSubview:", lb);
+    return lb;
+  }
+
+  function createWidget(host) {
+    removeOrphanContainers(host);
+    const container = safeCall(safeClass("UIView"), "new");
+    safeCall(container, "setTag:", DUO_TAG);
+    safeCall(container, "setOpaque:", false);
+    safeCall(container, "setUserInteractionEnabled:", false);
+    safeCall(container, "setClipsToBounds:", false);
+    safeCall(container, "setBackgroundColor:", safeCall(safeClass("UIColor"), "clearColor"));
+    safeCall(container, "setHidden:", true);
+    safeCall(host, "addSubview:", container);
+    registerGone(container, "setHidden:", 1);
+
+    const rootLayer = safeCall(container, "layer");
+    const layers = {
+      track: createShapeLayer(rootLayer, true),
+      progress: createShapeLayer(rootLayer, true),
+      dotInactive: createShapeLayer(rootLayer, false),
+      dotActive: createShapeLayer(rootLayer, false),
+      wifiInactive: createShapeLayer(rootLayer, true),
+      wifiActive: createShapeLayer(rootLayer, true),
+      wifiDrop: createShapeLayer(rootLayer, false),
+      plane: createShapeLayer(rootLayer, false),
+      bolt: createShapeLayer(rootLayer, false),
+    };
+    const labels = {
+      pct: createLabel(container),
+      net: createLabel(container),
+    };
+    return { container, layers, labels };
+  }
+
+  function renderWidget(rec, state, tint, sz) {
+    const showBoltNow = !!(state.charging && cfg.showBolt && cfg.showPercent);
+    const wifiConnected = state.wifi >= 0;
+    const cellText = !wifiConnected && !state.airplane && cfg.showCellType ? state.cellText : "";
+    const tKey = colorKey(tint);
+    const renderKey = [
+      sz,
+      state.pct,
+      state.charging ? 1 : 0,
+      state.lowPower ? 1 : 0,
+      state.wifi,
+      state.cellBars,
+      state.airplane ? 1 : 0,
+      cellText,
+      tKey,
+      cfg.showPercent ? 1 : 0,
+      showBoltNow ? 1 : 0,
+      cfg.showCellType ? 1 : 0,
+    ].join("|");
+
+    if (rec.lastRenderKey === renderKey) return;
+    rec.lastRenderKey = renderKey;
+
+    const CATransaction = safeClass("CATransaction");
+    if (CATransaction) {
+      safeCall(CATransaction, "begin");
+      safeCall(CATransaction, "setDisableActions:", true);
+    }
+
+    try {
+      const c = makeCoord(sz);
+      const dark = isColorDark(tint);
+      const activeCol = tint || makeWhite(dark ? 0 : 1, 1);
+      const inactiveCol = dark ? makeWhite(0, 0x38 / 255.0) : makeWhite(1, 0x55 / 255.0);
+      const battCol = resolveBatteryColor(state, activeCol);
+
+      const cx = c.X(DESIGN_CX);
+      const cy = c.Y(DESIGN_CY);
+      const r = RING_RADIUS * c.s;
+      const ringW = RING_WIDTH * c.s;
+      const lvl = clamp(state.pct / 100.0, 0.0, 1.0);
+      const L = rec.layers;
+      const LB = rec.labels;
+      const UIFont = safeClass("UIFont");
+
+      // 1) Battery ring & top percentage / bolt
+      if (!cfg.showPercent) {
+        setLayerStroke(L.track, inactiveCol, ringW);
+        setLayerPath(L.track, makeArcPath(cx, cy, r, ARC_START, ARC_END));
+        if (lvl > 0) {
+          setLayerStroke(L.progress, battCol, ringW);
+          setLayerPath(L.progress, makeArcPath(cx, cy, r, ARC_START, ARC_START + ARC_SWEEP * lvl));
+        } else {
+          safeCall(L.progress, "setHidden:", true);
+        }
+        safeCall(LB.pct, "setHidden:", true);
+        safeCall(L.bolt, "setHidden:", true);
+      } else {
+        let leftTopEnd = 236.0;
+        let rightTopStart = 304.0;
+        if (state.pct >= 100 && showBoltNow) {
+          leftTopEnd = 220.0;
+          rightTopStart = 320.0;
+        } else if (state.pct >= 100 || (state.pct >= 10 && showBoltNow)) {
+          leftTopEnd = 229.0;
+          rightTopStart = 311.0;
+        } else if (showBoltNow) {
+          leftTopEnd = 234.0;
+          rightTopStart = 306.0;
+        }
+
+        const trackPaths = [
+          makeArcPath(cx, cy, r, ARC_START, leftTopEnd),
+          makeArcPath(cx, cy, r, rightTopStart, ARC_END),
+        ];
+        setLayerStroke(L.track, inactiveCol, ringW);
+        setLayerPath(L.track, combinePaths(trackPaths));
+
+        const progEnd = ARC_START + ARC_SWEEP * lvl;
+        const progPaths = [];
+        if (progEnd > ARC_START && lvl > 0) {
+          progPaths.push(makeArcPath(cx, cy, r, ARC_START, Math.min(progEnd, leftTopEnd)));
+        }
+        if (progEnd > rightTopStart) {
+          progPaths.push(makeArcPath(cx, cy, r, rightTopStart, Math.min(progEnd, ARC_END)));
+        }
+        if (progPaths.length > 0) {
+          setLayerStroke(L.progress, battCol, ringW);
+          setLayerPath(L.progress, combinePaths(progPaths));
+        } else {
+          safeCall(L.progress, "setHidden:", true);
+        }
+
+        const pctText = String(state.pct);
+        const pctFontSize = (showBoltNow && state.pct >= 100 ? 78 : 90) * c.s;
+        const pctFont = safeCall(UIFont, "boldSystemFontOfSize:", pctFontSize);
+        if (pctFont) safeCall(LB.pct, "setFont:", pctFont);
+        safeCall(LB.pct, "setTextColor:", activeCol);
+        safeCall(LB.pct, "setText:", pctText);
+
+        const estH = 108 * c.s;
+        let tw = (pctText.length * 52 + 8) * c.s;
+        const fit = safeCall(LB.pct, "sizeThatFits:", [210 * c.s, estH]);
+        if (fit && fit[0] > 0) tw = clamp(fit[0] + 4 * c.s, 42 * c.s, 175 * c.s);
+
+        if (showBoltNow) {
+          const boltW = 50 * c.s;
+          const boltH = 78 * c.s;
+          const gap = 8 * c.s;
+          const totalW = tw + gap + boltW;
+          const left = c.X(DESIGN_CX) - totalW / 2.0;
+          const topY = c.Y(60) - estH / 2.0;
+          safeCall(LB.pct, "setFrame:", [left, topY, tw, estH]);
+          safeCall(LB.pct, "setHidden:", false);
+          setLayerFill(L.bolt, battCol);
+          setLayerPath(L.bolt, makeBoltPath(left + tw + gap, c.Y(60) - boltH / 2.0, boltW, boltH));
+        } else {
+          const boxW = Math.max(tw, 80 * c.s);
+          safeCall(LB.pct, "setFrame:", [c.X(DESIGN_CX) - boxW / 2.0, c.Y(60) - estH / 2.0, boxW, estH]);
+          safeCall(LB.pct, "setHidden:", false);
+          safeCall(L.bolt, "setHidden:", true);
+        }
+      }
+
+      // 2) Cellular dots (4 dots; all dimmed in airplane mode)
+      const shownCell = state.airplane ? 0 : state.cellBars;
+      const activeDots = [];
+      const inactiveDots = [];
+      for (let i = 0; i < 4; i++) {
+        const dp = makeCirclePath(c.X(DOT_X[i]), c.Y(DOT_Y[i]), DOT_RADIUS * c.s);
+        if (shownCell > i) activeDots.push(dp);
+        else inactiveDots.push(dp);
+      }
+      setLayerFill(L.dotActive, activeCol);
+      setLayerPath(L.dotActive, combinePaths(activeDots));
+      setLayerFill(L.dotInactive, inactiveCol);
+      setLayerPath(L.dotInactive, combinePaths(inactiveDots));
+
+      // 3) Center indicator (Wi-Fi / Airplane / Cellular Type)
+      if (wifiConnected) {
+        const wAct = [];
+        const wInact = [];
+        (state.wifi >= 2 ? wAct : wInact).push(makeWifiArcPath(1, c));
+        (state.wifi >= 1 ? wAct : wInact).push(makeWifiArcPath(2, c));
+        const wifiW = WIFI_WIDTH * c.s;
+        setLayerStroke(L.wifiActive, activeCol, wifiW);
+        setLayerPath(L.wifiActive, combinePaths(wAct));
+        setLayerStroke(L.wifiInactive, inactiveCol, wifiW);
+        setLayerPath(L.wifiInactive, combinePaths(wInact));
+        setLayerFill(L.wifiDrop, activeCol);
+        setLayerPath(L.wifiDrop, makeWifiDropPath(c));
+        safeCall(L.plane, "setHidden:", true);
+        safeCall(LB.net, "setHidden:", true);
+      } else if (state.airplane) {
+        safeCall(L.wifiActive, "setHidden:", true);
+        safeCall(L.wifiInactive, "setHidden:", true);
+        safeCall(L.wifiDrop, "setHidden:", true);
+        safeCall(LB.net, "setHidden:", true);
+        setLayerFill(L.plane, activeCol);
+        setLayerPath(L.plane, makeAirplanePath(c));
+      } else if (cellText) {
+        safeCall(L.wifiActive, "setHidden:", true);
+        safeCall(L.wifiInactive, "setHidden:", true);
+        safeCall(L.wifiDrop, "setHidden:", true);
+        safeCall(L.plane, "setHidden:", true);
+        const netFontSize = (cellText.length <= 2 ? 124 : cellText.length <= 3 ? 104 : cellText.length <= 4 ? 86 : 72) * c.s;
+        const netFont = safeCall(UIFont, "boldSystemFontOfSize:", netFontSize);
+        if (netFont) safeCall(LB.net, "setFont:", netFont);
+        safeCall(LB.net, "setTextColor:", activeCol);
+        safeCall(LB.net, "setText:", cellText);
+        const nw = 220 * c.s;
+        const nh = 135 * c.s;
+        safeCall(LB.net, "setFrame:", [c.X(DESIGN_CX) - nw / 2.0, c.Y(222) - nh / 2.0, nw, nh]);
+        safeCall(LB.net, "setHidden:", false);
+      } else {
+        safeCall(L.wifiActive, "setHidden:", true);
+        safeCall(L.wifiInactive, "setHidden:", true);
+        safeCall(L.wifiDrop, "setHidden:", true);
+        safeCall(L.plane, "setHidden:", true);
+        safeCall(LB.net, "setHidden:", true);
+      }
+    } finally {
+      if (CATransaction) safeCall(CATransaction, "commit");
+    }
+  }
+
+  // ---------------- Status Bar View Tree Walker ----------------
+  function isKnownGlyphClass(cn) {
+    if (cn.indexOf("STUIStatusBar") !== 0) return false;
+    return (
+      cn.indexOf("Battery") >= 0 ||
+      cn.indexOf("Wifi") >= 0 ||
+      cn.indexOf("Cellular") >= 0 ||
+      cn.indexOf("Signal") >= 0 ||
+      cn.indexOf("AirplaneMode") >= 0
+    );
+  }
+
+  function hasStatusPrefix(cn) {
+    return (
+      cn.indexOf("STUIStatusBar") === 0 ||
+      cn.indexOf("_STUIStatusBar") === 0 ||
+      cn.indexOf("_UIStatusBar") === 0 ||
+      cn.indexOf("UIStatusBar") === 0
+    );
+  }
+
+  function unionRect(a, b) {
+    if (!a) return [b[0], b[1], b[2], b[3]];
+    const x0 = Math.min(a[0], b[0]);
+    const y0 = Math.min(a[1], b[1]);
+    const x1 = Math.max(a[0] + a[2], b[0] + b[2]);
+    const y1 = Math.max(a[1] + a[3], b[1] + b[3]);
+    return [x0, y0, x1 - x0, y1 - y0];
+  }
+
+  function readSignalColor(sub, cn) {
+    // Issue #65 guard: STUIStatusBarDualCellularSignalView has no activeColor selector.
+    if (responds(sub, "activeColor")) {
+      const c = safeCall(sub, "activeColor");
+      if (c) return c;
+    }
+    if (cn.indexOf("DualCellular") >= 0 && responds(sub, "topSignalView")) {
+      const top = safeCall(sub, "topSignalView");
+      if (top && responds(top, "activeColor")) {
+        const tc = safeCall(top, "activeColor");
+        if (tc) return tc;
+      }
+    }
+    return null;
+  }
+
+  function walkHost(view, host, rec, rightEdgeX, ctx, depth) {
+    if (!view || depth > MAX_WALK_DEPTH) return;
+    const subs = safeCall(view, "subviews");
+    if (!subs || !subs.length) return;
+
+    for (let i = 0; i < subs.length; i++) {
+      const sub = subs[i];
+      if (!sub) continue;
+      if (safeCall(sub, "tag") === DUO_TAG || equalObj(sub, rec.container)) continue;
+
+      const cn = getClassName(sub);
+      const frame = safeCall(sub, "frame");
+      let r = null;
+      if (frame && frame.length === 4) {
+        const conv = safeCall(view, "convertRect:toView:", frame, host);
+        r = conv && conv.length === 4 ? conv : frame;
+      }
+      const rightRegion = !!(r && r[0] + r[2] / 2.0 > rightEdgeX);
+
+      if (cn.indexOf("SignalView") >= 0) {
+        const sc = readSignalColor(sub, cn);
+        if (sc) ctx.sigColor = sc;
+      }
+
+      if (cn.indexOf("StringView") >= 0) {
+        const tc = responds(sub, "textColor") ? safeCall(sub, "textColor") : null;
+        if (tc) {
+          if (rightRegion) ctx.rightLblColor = tc;
+          else if (!ctx.anyLblColor) ctx.anyLblColor = tc;
+        }
+        if (rightRegion && !ctx.stockCellText && responds(sub, "text")) {
+          const txt = safeCall(sub, "text");
+          if (typeof txt === "string") {
+            const trimmed = txt.trim();
+            if (CELL_TEXT_RE.test(trimmed)) ctx.stockCellText = trimmed.toUpperCase();
+          }
+        }
+      }
+
+      const childSubs = safeCall(sub, "subviews");
+      const isLeaf = !childSubs || childSubs.length === 0;
+      const known = isKnownGlyphClass(cn);
+      const match = known || (isLeaf && rightRegion && hasStatusPrefix(cn) && r && r[2] > 1.0);
+
+      if (match) {
+        const mine = containsObj(rec.hiddenViews, sub);
+        if (active) {
+          const isHid = !!safeCall(sub, "isHidden");
+          const alpha = Number(safeCall(sub, "alpha"));
+          const wasVisible = (!isHid && (!Number.isFinite(alpha) || alpha > 0.02)) || mine;
+          if (wasVisible && r) {
+            ctx.anyVisible = true;
+            ctx.cluster = unionRect(ctx.cluster, r);
+            if (cn.indexOf("BatteryView") >= 0 && r[3] > 1.0) {
+              if (!ctx.battRect || r[3] < ctx.battRect[3]) ctx.battRect = r;
+            }
+          }
+          if (!isHid) safeCall(sub, "setHidden:", true);
+          if (!mine) {
+            rec.hiddenViews.push(sub);
+            registerGone(sub, "setHidden:", 0);
+          }
+        } else if (mine) {
+          safeCall(sub, "setHidden:", false);
+        }
+      }
+
+      if (!isLeaf) walkHost(sub, host, rec, rightEdgeX, ctx, depth + 1);
+    }
+  }
+
+  function restoreBarViews(rec) {
+    if (!rec) return;
+    for (let i = 0; i < rec.hiddenViews.length; i++) {
+      safeCall(rec.hiddenViews[i], "setHidden:", false);
+    }
+    rec.hiddenViews = [];
+    if (rec.container) safeCall(rec.container, "setHidden:", true);
+  }
+
+  function getOrCreateRecord(bar) {
+    for (let i = 0; i < barRecords.length; i++) {
+      if (equalObj(barRecords[i].bar, bar)) return barRecords[i];
+    }
+    const rec = {
+      bar,
+      host: null,
+      container: null,
+      layers: null,
+      labels: null,
+      hiddenViews: [],
+      lastRenderKey: "",
+      lastFrameKey: "",
+      styleColor: null,
+      styleSeq: 0,
+      windowless: 0,
+      inLayout: false,
+    };
+    barRecords.push(rec);
+    return rec;
+  }
+
+  function syncBar(bar, fromTimer) {
+    if (!bar) return;
+    const rec = getOrCreateRecord(bar);
+    if (rec.inLayout) return;
+    rec.inLayout = true;
+
+    try {
+      const host = (responds(bar, "foregroundView") ? safeCall(bar, "foregroundView") : null) || bar;
+      if (!active) {
+        restoreBarViews(rec);
+        return;
+      }
+
+      if (!rec.container || !equalObj(rec.host, host)) {
+        if (rec.container) restoreBarViews(rec);
+        const w = createWidget(host);
+        rec.host = host;
+        rec.container = w.container;
+        rec.layers = w.layers;
+        rec.labels = w.labels;
+        rec.lastRenderKey = "";
+        rec.lastFrameKey = "";
+      } else if (!equalObj(safeCall(rec.container, "superview"), host)) {
+        safeCall(host, "addSubview:", rec.container);
+      }
+
+      const bounds = safeCall(host, "bounds");
+      const hostW = bounds && bounds[2] > 0 ? bounds[2] : (typeof device !== "undefined" ? device.width : 402);
+      const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
+      const rightEdgeX = hostW * RIGHT_REGION_RATIO;
+
+      const ctx = {
+        anyVisible: false,
+        cluster: null,
+        battRect: null,
+        sigColor: null,
+        rightLblColor: null,
+        anyLblColor: null,
+        stockCellText: "",
+      };
+      walkHost(host, host, rec, rightEdgeX, ctx, 0);
+
+      const hasWindow = !!safeCall(bar, "window");
+      const show = active && ctx.anyVisible && hasWindow;
+      if (!show) {
+        if (!safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
+        if (fromTimer) rec.windowless = hasWindow ? 0 : rec.windowless + 1;
+        return;
+      }
+      rec.windowless = 0;
+
+      const state = readStatusData(bar, ctx.stockCellText);
+      const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
+
+      const anchorH = ctx.battRect ? ctx.battRect[3] : ctx.cluster ? ctx.cluster[3] : 13.0;
+      const base = clamp(anchorH * 2.0, 20.0, 36.0);
+      const sz = Math.round(clamp(base * cfg.scale, 12.0, 64.0));
+      const cy = (ctx.battRect ? ctx.battRect[1] + ctx.battRect[3] / 2.0 : ctx.cluster ? ctx.cluster[1] + ctx.cluster[3] / 2.0 : hostH / 2.0) - cfg.offsetY;
+      const cx = (ctx.cluster && ctx.cluster[2] > 1.0 ? ctx.cluster[0] + ctx.cluster[2] / 2.0 : hostW - sz / 2.0 - 10.0) + cfg.offsetX;
+      const fx = Math.round(cx - sz / 2.0);
+      const fy = Math.round(cy - sz / 2.0);
+      const frameKey = fx + "," + fy + "," + sz;
+
+      if (rec.lastFrameKey !== frameKey) {
+        rec.lastFrameKey = frameKey;
+        rec.lastRenderKey = "";
+        safeCall(rec.container, "setFrame:", [fx, fy, sz, sz]);
+        safeCall(host, "bringSubviewToFront:", rec.container);
+      }
+
+      if (safeCall(rec.container, "isHidden")) {
+        safeCall(rec.container, "setHidden:", false);
+        safeCall(host, "bringSubviewToFront:", rec.container);
+      }
+
+      renderWidget(rec, state, tint, sz);
+    } catch (e) {
+      logOnce("syncErr", "syncBar failed: " + String(e).slice(0, 180));
+    } finally {
+      rec.inLayout = false;
+    }
+  }
+
+  function syncAllBars(fromTimer) {
+    try {
+      const list = views("STUIStatusBar") || [];
+      for (let i = 0; i < list.length; i++) syncBar(list[i], false);
+    } catch (_) {}
+
+    if (fromTimer) {
+      const kept = [];
+      for (let i = 0; i < barRecords.length; i++) {
+        const rec = barRecords[i];
+        const hasWin = !!safeCall(rec.bar, "window");
+        if (!hasWin) rec.windowless++;
+        else rec.windowless = 0;
+        if (rec.windowless >= 3) {
+          restoreBarViews(rec);
+          if (rec.container) safeCall(rec.container, "removeFromSuperview");
+        } else {
+          kept.push(rec);
+        }
+      }
+      barRecords = kept;
+    }
+  }
+
+  // ---------------- Lock Screen CC Grabber ----------------
+  function hideGrabberView(v) {
+    if (!v) return;
+    if (!safeCall(v, "isHidden")) safeCall(v, "setHidden:", true);
+    if (!containsObj(hiddenGrabbers, v)) {
+      hiddenGrabbers.push(v);
+      registerGone(v, "setHidden:", 0);
+    }
+  }
+
+  function restoreGrabbers() {
+    for (let i = 0; i < hiddenGrabbers.length; i++) {
+      safeCall(hiddenGrabbers[i], "setHidden:", false);
+    }
+    hiddenGrabbers = [];
+  }
+
+  function syncLSGrabber(shouldHide) {
+    if (!shouldHide) {
+      restoreGrabbers();
+      return;
+    }
+    try {
+      const containers = views("CSTeachableMomentsContainerView") || [];
+      const props = [
+        "controlCenterGrabberContainerView",
+        "controlCenterGrabberEffectContainerView",
+        "controlCenterGrabberView",
+      ];
+      for (let i = 0; i < containers.length; i++) {
+        const cv = containers[i];
+        for (let j = 0; j < props.length; j++) {
+          if (responds(cv, props[j])) hideGrabberView(safeCall(cv, props[j]));
+        }
+      }
+      const grabbers = views("CSControlCenterGrabberView") || [];
+      for (let i = 0; i < grabbers.length; i++) hideGrabberView(grabbers[i]);
+    } catch (e) {
+      logOnce("lsGrabber", "grabber sync skipped: " + String(e).slice(0, 120));
+    }
+  }
+
+  // ---------------- Hooks & Lifecycle ----------------
+  cfg = readPrefs();
+
+  const hLayout = installHook("STUIStatusBar", "layoutSubviews", (self, orig) => {
+    orig();
+    if (!active) return;
+    syncBar(self, false);
+  });
+
+  const hFg = installHook("STUIStatusBar", "setForegroundColor:", (self, orig, color) => {
+    orig();
+    if (!active || cfg.colorMode !== "auto" || !color) return;
+    const rec = getOrCreateRecord(self);
+    rec.styleColor = color;
+    rec.styleSeq = ++colorSeq;
+    syncBar(self, false);
+  });
+
+  const hStyle = installHook("STUIStatusBarStringView", "applyStyleAttributes:", (self, orig, attributes) => {
+    orig();
+    if (!active || cfg.colorMode !== "auto") return;
+    if (attributes && responds(attributes, "valueForKey:")) {
+      const tc = safeCall(attributes, "valueForKey:", "textColor");
+      if (tc) {
+        cachedStyleColor = tc;
+        cachedStyleSeq = ++colorSeq;
+      }
+    }
+    const now = Date.now();
+    if (now - lastStyleAt >= 200) {
+      lastStyleAt = now;
+      for (let i = 0; i < barRecords.length; i++) syncBar(barRecords[i].bar, false);
+      return;
+    }
+    if (styleTrailingPending) return;
+    styleTrailingPending = true;
+    after(0.22, () => {
+      styleTrailingPending = false;
+      lastStyleAt = Date.now();
+      if (!active || cfg.colorMode !== "auto") return;
+      for (let i = 0; i < barRecords.length; i++) syncBar(barRecords[i].bar, false);
+    });
+  });
+
+  onPrefs(() => {
+    cfg = readPrefs();
+    for (let i = 0; i < barRecords.length; i++) {
+      barRecords[i].lastRenderKey = "";
+      barRecords[i].lastFrameKey = "";
+    }
+    syncAllBars(false);
+    syncLSGrabber(active && cfg.hideLSGrabber);
+  });
+
+  onSwitch((on) => {
+    active = !!on;
+    if (!active) {
+      for (let i = 0; i < barRecords.length; i++) restoreBarViews(barRecords[i]);
+      restoreGrabbers();
+      return;
+    }
+    cfg = readPrefs();
+    for (let i = 0; i < barRecords.length; i++) {
+      barRecords[i].lastRenderKey = "";
+      barRecords[i].lastFrameKey = "";
+    }
+    syncAllBars(false);
+    syncLSGrabber(cfg.hideLSGrabber);
+  });
+
+  // Initial pass + periodic refresh (jinsb rests every() while the display is off).
+  syncAllBars(false);
+  syncLSGrabber(active && cfg.hideLSGrabber);
+  every(2.5, () => {
+    if (!active) return;
+    syncAllBars(true);
+    if (cfg.hideLSGrabber) syncLSGrabber(true);
+  });
+
+  const dev = typeof device !== "undefined" ? device : {};
+  log(
+    LOG_PREFIX +
+      "started model=" +
+      (dev.model || "?") +
+      " ios=" +
+      (dev.system || "?") +
+      " hooks=" +
+      [hLayout ? "layout" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-"].join(",")
+  );
+})();

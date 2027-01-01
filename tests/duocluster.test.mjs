@@ -1,0 +1,1026 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+const TWEAK_SRC = fs.readFileSync(path.join(ROOT, "tweaks", "DuoCluster", "tweak.js"), "utf8");
+const PKG_JSON = JSON.parse(fs.readFileSync(path.join(ROOT, "tweaks", "DuoCluster", "package.json"), "utf8"));
+
+/**
+ * Faithful simulator of jinsb 2.x's Script.m Objective-C bridge:
+ * - Every remote ObjC object returned to JS is wrapped in a BRAND NEW Proxy
+ *   (catches any accidental Proxy `===` or Map-key identity bugs).
+ * - CGPath and CGColor are opaque JSPtr objects that throw if coerced to number.
+ * - STUIStatusBarDualCellularSignalView explicitly lacks `activeColor`
+ *   (fails test if called without respondsToSelector: — Issue #65).
+ * - UIColor.getRed:green:blue:alpha: throws (out-pointers unsupported in JS).
+ */
+function createJinsbHarness(opts = {}) {
+  const logs = [];
+  const goneCalls = [];
+  const hooks = new Map(); // "Class|sel" -> fn
+  const prefHandlers = [];
+  const switchHandlers = [];
+  const timers = []; // { kind: 'after'|'every', delay, fn, cancelled }
+  const errors = [];
+  const stats = {
+    setPathCalls: 0,
+    dualActiveColorCalls: 0,
+    invalidSelectorCalls: [],
+  };
+
+  let nextPtr = 0xff00000100000000n; // > 2^53 to simulate A19 Pro MTE tagged pointers
+
+  function makeOpaquePtr(kind, meta) {
+    const addr = nextPtr;
+    nextPtr += 16n;
+    const hex = "0x" + addr.toString(16);
+    const ptr = {
+      __ptrKind: kind,
+      __ptrMeta: meta,
+      __addr: hex,
+      toString() {
+        return hex;
+      },
+      valueOf() {
+        throw new Error(`Opaque ${kind} JSPtr (${hex}) must NOT be coerced to a JS number!`);
+      },
+    };
+    return ptr;
+  }
+
+  function isWrappedProxy(v) {
+    return v && typeof v === "object" && "__rawObj" in v;
+  }
+
+  function unwrap(v) {
+    if (Array.isArray(v)) return v.map(unwrap);
+    if (isWrappedProxy(v)) return v.__rawObj;
+    return v;
+  }
+
+  let nextOid = 1;
+  function makeObj(className, methods = {}, props = {}) {
+    const obj = {
+      __oid: nextOid++,
+      __class: className,
+      __methods: methods,
+      __props: props,
+    };
+    return obj;
+  }
+
+  function defaultMethods(obj) {
+    return {
+      class: () => makeClassObj(obj.__class),
+      isEqual_: (other) => other && other.__oid === obj.__oid,
+      "isEqual:": (other) => other && other.__oid === obj.__oid,
+      respondsToSelector_: (sel) => hasMethod(obj, sel),
+      "respondsToSelector:": (sel) => hasMethod(obj, sel),
+      description: () => `<${obj.__class}: ${obj.__oid}>`,
+    };
+  }
+
+  function hasMethod(obj, sel) {
+    if (Object.prototype.hasOwnProperty.call(obj.__methods, sel)) return true;
+    const colonless = sel.endsWith(":") ? sel.slice(0, -1) + "_" : null;
+    if (colonless && Object.prototype.hasOwnProperty.call(obj.__methods, colonless)) return true;
+    const defs = defaultMethods(obj);
+    return Object.prototype.hasOwnProperty.call(defs, sel);
+  }
+
+  function selectorFor(obj, name, nargs) {
+    if (name.includes(":") || !name.includes("_") || nargs === 0 || !name.endsWith("_")) return name;
+    const chars = name.split("");
+    chars[chars.length - 1] = ":";
+    const lead = name.match(/^_*/)[0].length;
+    const inner = [];
+    for (let i = lead; i < name.length - 1; i++) {
+      if (name[i] === "_") inner.push(i);
+    }
+    const need = nargs - 1;
+    function pick(from, left) {
+      if (left === 0) {
+        const cand = chars.join("");
+        return hasMethod(obj, cand) ? cand : null;
+      }
+      for (let i = from; i + left <= inner.length; i++) {
+        chars[inner[i]] = ":";
+        const hit = pick(i + 1, left - 1);
+        if (hit) return hit;
+        chars[inner[i]] = "_";
+      }
+      return null;
+    }
+    return inner.length >= need ? pick(0, need) || chars.join("") : chars.join("");
+  }
+
+  function callRaw(obj, rawSel, rawArgs) {
+    if (!obj) return null;
+    const sel = selectorFor(obj, rawSel, rawArgs.length);
+    const args = rawArgs.map(unwrap);
+
+    if (obj.__class === "STUIStatusBarDualCellularSignalView" && sel === "activeColor") {
+      stats.dualActiveColorCalls++;
+      errors.push("Called activeColor on STUIStatusBarDualCellularSignalView!");
+    }
+
+    const fn =
+      (Object.prototype.hasOwnProperty.call(obj.__methods, sel) && obj.__methods[sel]) ||
+      defaultMethods(obj)[sel];
+    if (!fn) {
+      const msg = `<${obj.__class}> has no method ${sel}`;
+      stats.invalidSelectorCalls.push(msg);
+      throw new Error(msg);
+    }
+    const res = fn(...args);
+    return wrap(res);
+  }
+
+  // Always return a fresh Proxy for every ObjC object (matching Script.m's obj_to_js)
+  function wrap(val) {
+    if (val === null || val === undefined) return val;
+    if (typeof val !== "object") return val;
+    if (val.__ptrKind) return val; // opaque JSPtr stays as-is
+    if (Array.isArray(val)) return val.map(wrap);
+    if (!("__oid" in val)) return val;
+
+    return new Proxy(
+      { __rawObj: val },
+      {
+        get(t, k) {
+          if (k === "__rawObj") return val;
+          if (k === "__h") return val;
+          if (k === "call") return (s, ...a) => callRaw(val, s, a);
+          if (k === "toString" || k === Symbol.toPrimitive) return () => String(callRaw(val, "description", []));
+          if (typeof k !== "string" || k === "then" || k === "toJSON") return undefined;
+          return (...a) => callRaw(val, k, a);
+        },
+      }
+    );
+  }
+
+  // ---------------- Mock UIKit / CoreAnimation / SpringBoard Classes ----------------
+  function makeColorObj(r, g, b, a = 1, space = "UIExtendedSRGBColorSpace") {
+    const desc =
+      space === "UIExtendedGrayColorSpace"
+        ? `UIExtendedGrayColorSpace ${r} ${a}`
+        : `${space} ${r} ${g} ${b} ${a}`;
+    const c = makeObj(
+      "UIColor",
+      {
+        CGColor: () => makeOpaquePtr("CGColor", { r, g, b, a }),
+        "getRed:green:blue:alpha:": () => {
+          throw new Error("UIColor getRed:green:blue:alpha: out-pointer is unsupported in jinsb JS!");
+        },
+        description: () => desc,
+      },
+      { r, g, b, a, space }
+    );
+    return c;
+  }
+
+  function makeCIColorObj(uiColor) {
+    const p = uiColor.__props;
+    return makeObj(
+      "CIColor",
+      {
+        red: () => p.r,
+        green: () => p.g,
+        blue: () => p.b,
+        alpha: () => p.a,
+      },
+      { r: p.r, g: p.g, b: p.b, a: p.a }
+    );
+  }
+
+  function makePathObj(ops = []) {
+    const pathObj = makeObj(
+      "UIBezierPath",
+      {
+        "moveToPoint:": (pt) => ops.push({ op: "move", pt }),
+        "addLineToPoint:": (pt) => ops.push({ op: "line", pt }),
+        "addCurveToPoint:controlPoint1:controlPoint2:": (pt, c1, c2) => ops.push({ op: "curve", pt, c1, c2 }),
+        "addArcWithCenter:radius:startAngle:endAngle:clockwise:": (center, radius, startAngle, endAngle, clockwise) =>
+          ops.push({ op: "arc", center, radius, startAngle, endAngle, clockwise }),
+        closePath: () => ops.push({ op: "close" }),
+        "appendPath:": (other) => {
+          for (const op of other.__props.ops) ops.push(op);
+        },
+        CGPath: () => makeOpaquePtr("CGPath", { ops: ops.slice() }),
+      },
+      { ops }
+    );
+    return pathObj;
+  }
+
+  function makeLayerObj(className = "CALayer") {
+    const props = {
+      sublayers: [],
+      mask: null,
+      path: null,
+      strokeColor: null,
+      fillColor: null,
+      lineWidth: 1,
+      lineCap: "butt",
+      hidden: false,
+    };
+    return makeObj(
+      className,
+      {
+        mask: () => props.mask,
+        "addSublayer:": (l) => props.sublayers.push(l),
+        sublayers: () => props.sublayers.slice(),
+        "setPath:": (cgPath) => {
+          assert.equal(cgPath?.__ptrKind, "CGPath", "setPath: must receive an opaque CGPath JSPtr");
+          stats.setPathCalls++;
+          props.path = cgPath;
+        },
+        path: () => props.path,
+        "setStrokeColor:": (cgColor) => {
+          if (cgColor !== null) {
+            assert.equal(cgColor?.__ptrKind, "CGColor", "setStrokeColor: must receive CGColor JSPtr or null");
+          }
+          props.strokeColor = cgColor;
+        },
+        "setFillColor:": (cgColor) => {
+          if (cgColor !== null) {
+            assert.equal(cgColor?.__ptrKind, "CGColor", "setFillColor: must receive CGColor JSPtr or null");
+          }
+          props.fillColor = cgColor;
+        },
+        "setLineWidth:": (w) => {
+          props.lineWidth = w;
+        },
+        "setLineCap:": (cap) => {
+          props.lineCap = cap;
+        },
+        "setHidden:": (h) => {
+          props.hidden = !!h;
+        },
+        isHidden: () => props.hidden,
+      },
+      props
+    );
+  }
+
+  function makeViewObj(className, initProps = {}, extraMethods = {}) {
+    const props = {
+      frame: initProps.frame || [0, 0, 0, 0],
+      bounds: initProps.bounds || [0, 0, (initProps.frame || [0, 0, 0, 0])[2], (initProps.frame || [0, 0, 0, 0])[3]],
+      subviews: [],
+      superview: null,
+      window: initProps.window !== undefined ? initProps.window : null,
+      hidden: !!initProps.hidden,
+      alpha: initProps.alpha !== undefined ? initProps.alpha : 1,
+      tag: initProps.tag || 0,
+      opaque: initProps.opaque !== undefined ? initProps.opaque : true,
+      userInteractionEnabled: initProps.userInteractionEnabled !== undefined ? initProps.userInteractionEnabled : true,
+      clipsToBounds: false,
+      backgroundColor: initProps.backgroundColor || null,
+      layer: makeLayerObj("CALayer"),
+      text: initProps.text !== undefined ? initProps.text : "",
+      textColor: initProps.textColor || null,
+      font: initProps.font || null,
+      textAlignment: 0,
+      numberOfLines: 1,
+      adjustsFontSizeToFitWidth: false,
+      minimumScaleFactor: 1,
+      ...initProps,
+    };
+
+    const view = makeObj(
+      className,
+      {
+        subviews: () => props.subviews.slice(),
+        superview: () => props.superview,
+        window: () => props.window || (props.superview ? callRaw(props.superview, "window", []) : null),
+        "addSubview:": (child) => {
+          if (child.__props.superview && child.__props.superview !== view) {
+            const old = child.__props.superview.__props.subviews;
+            const idx = old.indexOf(child);
+            if (idx >= 0) old.splice(idx, 1);
+          }
+          if (!props.subviews.includes(child)) props.subviews.push(child);
+          child.__props.superview = view;
+        },
+        removeFromSuperview: () => {
+          if (props.superview) {
+            const arr = props.superview.__props.subviews;
+            const idx = arr.indexOf(view);
+            if (idx >= 0) arr.splice(idx, 1);
+            props.superview = null;
+          }
+        },
+        "bringSubviewToFront:": (child) => {
+          const idx = props.subviews.indexOf(child);
+          if (idx >= 0) {
+            props.subviews.splice(idx, 1);
+            props.subviews.push(child);
+          }
+        },
+        frame: () => props.frame.slice(),
+        "setFrame:": (f) => {
+          props.frame = f.slice();
+          props.bounds = [0, 0, f[2], f[3]];
+        },
+        bounds: () => props.bounds.slice(),
+        "convertRect:toView:": (rect, target) => {
+          // Simple additive translation across ancestors up to target
+          let ox = 0;
+          let oy = 0;
+          let cur = view;
+          while (cur && cur !== target) {
+            ox += cur.__props.frame[0];
+            oy += cur.__props.frame[1];
+            cur = cur.__props.superview;
+          }
+          return [rect[0] + ox, rect[1] + oy, rect[2], rect[3]];
+        },
+        isHidden: () => props.hidden,
+        "setHidden:": (h) => {
+          props.hidden = !!h;
+        },
+        alpha: () => props.alpha,
+        "setAlpha:": (a) => {
+          props.alpha = a;
+        },
+        tag: () => props.tag,
+        "setTag:": (t) => {
+          props.tag = t;
+        },
+        "setOpaque:": (o) => {
+          props.opaque = !!o;
+        },
+        "setUserInteractionEnabled:": (u) => {
+          props.userInteractionEnabled = !!u;
+        },
+        "setClipsToBounds:": (c) => {
+          props.clipsToBounds = !!c;
+        },
+        backgroundColor: () => props.backgroundColor,
+        "setBackgroundColor:": (c) => {
+          props.backgroundColor = c;
+        },
+        layer: () => props.layer,
+        text: () => props.text,
+        "setText:": (t) => {
+          props.text = t;
+        },
+        textColor: () => props.textColor,
+        "setTextColor:": (c) => {
+          props.textColor = c;
+        },
+        font: () => props.font,
+        "setFont:": (f) => {
+          props.font = f;
+        },
+        "setTextAlignment:": (a) => {
+          props.textAlignment = a;
+        },
+        "setNumberOfLines:": (n) => {
+          props.numberOfLines = n;
+        },
+        "setAdjustsFontSizeToFitWidth:": (b) => {
+          props.adjustsFontSizeToFitWidth = !!b;
+        },
+        "setMinimumScaleFactor:": (f) => {
+          props.minimumScaleFactor = f;
+        },
+        "sizeThatFits:": (sz) => {
+          const fs = props.font ? props.font.__props.size : 12;
+          return [Math.min(sz[0], Math.max(10, props.text.length * fs * 0.62)), Math.min(sz[1], fs * 1.15)];
+        },
+        ...extraMethods,
+      },
+      props
+    );
+    return view;
+  }
+
+  let txDepth = 0;
+  const txBalance = { begins: 0, commits: 0 };
+
+  const classes = {
+    UIColor: makeObj("UIColorClass", {
+      "colorWithRed:green:blue:alpha:": (r, g, b, a) => makeColorObj(r, g, b, a),
+      "colorWithWhite:alpha:": (w, a) => makeColorObj(w, w, w, a, "UIExtendedGrayColorSpace"),
+      clearColor: () => makeColorObj(0, 0, 0, 0, "UIExtendedGrayColorSpace"),
+      whiteColor: () => makeColorObj(1, 1, 1, 1, "UIExtendedGrayColorSpace"),
+      blackColor: () => makeColorObj(0, 0, 0, 1, "UIExtendedGrayColorSpace"),
+    }),
+    CIColor: makeObj("CIColorClass", {
+      alloc: () =>
+        makeObj("CIColorAlloc", {
+          "initWithColor:": (uiColor) => makeCIColorObj(uiColor),
+        }),
+    }),
+    UIBezierPath: makeObj("UIBezierPathClass", {
+      bezierPath: () => makePathObj([]),
+      "bezierPathWithArcCenter:radius:startAngle:endAngle:clockwise:": (center, radius, startAngle, endAngle, clockwise) =>
+        makePathObj([{ op: "arc", center, radius, startAngle, endAngle, clockwise }]),
+      "bezierPathWithOvalInRect:": (rect) => makePathObj([{ op: "oval", rect }]),
+    }),
+    CAShapeLayer: makeObj("CAShapeLayerClass", {
+      layer: () => makeLayerObj("CAShapeLayer"),
+    }),
+    CATransaction: makeObj("CATransactionClass", {
+      begin: () => {
+        txDepth++;
+        txBalance.begins++;
+      },
+      commit: () => {
+        txDepth--;
+        txBalance.commits++;
+      },
+      "setDisableActions:": () => {},
+    }),
+    UIView: makeObj("UIViewClass", {
+      new: () => makeViewObj("UIView"),
+    }),
+    UILabel: makeObj("UILabelClass", {
+      new: () => makeViewObj("UILabel"),
+    }),
+    UIFont: makeObj("UIFontClass", {
+      "boldSystemFontOfSize:": (size) => makeObj("UIFont", { pointSize: () => size }, { size, weight: "bold" }),
+    }),
+    NSProcessInfo: makeObj("NSProcessInfoClass", {
+      processInfo: () => makeObj("NSProcessInfo", { isLowPowerModeEnabled: () => !!state.lowPower }),
+    }),
+    STUIStatusBar: makeObj("STUIStatusBarClass", {}),
+    STUIStatusBarStringView: makeObj("STUIStatusBarStringViewClass", {}),
+    CSTeachableMomentsContainerView: makeObj("CSTeachableMomentsContainerViewClass", {}),
+    CSControlCenterGrabberView: makeObj("CSControlCenterGrabberViewClass", {}),
+  };
+
+  function makeClassObj(name) {
+    if (classes[name]) return classes[name];
+    const c = makeObj(name + "Class", { description: () => name });
+    classes[name] = c;
+    return c;
+  }
+  for (const [k, v] of Object.entries(classes)) {
+    v.__methods.description = () => k;
+  }
+
+  // Mutable simulated environment state
+  const state = {
+    prefs: Object.fromEntries(PKG_JSON.prefs.filter((r) => r.key).map((r) => [r.key, r.default])),
+    lowPower: opts.lowPower || false,
+    bars: [],
+    teachableContainers: [],
+    grabberViews: [],
+  };
+
+  const allViewsByClass = {
+    STUIStatusBar: () => state.bars,
+    CSTeachableMomentsContainerView: () => state.teachableContainers,
+    CSControlCenterGrabberView: () => state.grabberViews,
+  };
+
+  const sandbox = {
+    console,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    JSON,
+    Date,
+    parseInt,
+    isFinite,
+    device: {
+      model: opts.model || "iPhone18,1",
+      system: opts.system || "27.0.1",
+      width: 402,
+      height: 874,
+      scale: 3,
+      duo: false,
+    },
+    cls: (name) => wrap(classes[name] || null),
+    hook: (cname, sel, fn) => {
+      hooks.set(cname + "|" + sel, fn);
+      return true;
+    },
+    views: (cname) => wrap((allViewsByClass[cname] ? allViewsByClass[cname]() : []).slice()),
+    after: (sec, fn) => {
+      timers.push({ kind: "after", delay: sec, fn, cancelled: false });
+    },
+    every: (sec, fn) => {
+      const t = { kind: "every", delay: sec, fn, cancelled: false };
+      timers.push(t);
+      return () => {
+        t.cancelled = true;
+      };
+    },
+    pref: (key) => (Object.prototype.hasOwnProperty.call(state.prefs, key) ? state.prefs[key] : null),
+    onPrefs: (fn) => prefHandlers.push(fn),
+    onSwitch: (fn) => switchHandlers.push(fn),
+    whenGone: (obj, sel, arg) => {
+      const raw = unwrap(obj);
+      goneCalls.push({ oid: raw.__oid, cls: raw.__class, sel, arg });
+    },
+    log: (...a) => logs.push(a.join(" ")),
+  };
+
+  function makeStatusBar({
+    hasWindow = true,
+    battery = 85,
+    charging = false,
+    lowPower = false,
+    wifi = 3,
+    wifiEnabled = true,
+    cellularBars = 3,
+    cellularType = 10,
+    cellularEnabled = true,
+    secondaryCellularBars = 1,
+    secondaryCellularType = 6,
+    secondaryCellularEnabled = false,
+    dualSimView = false,
+    airplane = false,
+    includeAirplaneEntry = true,
+    stockCellText = "",
+    fgColor = makeColorObj(1, 1, 1, 1),
+    includeStockGlyphs = true,
+  } = {}) {
+    const win = hasWindow ? makeViewObj("UIWindow", { frame: [0, 0, 402, 874] }) : null;
+    const fg = makeViewObj("UIView", { frame: [0, 0, 402, 54], window: win });
+    const sigColor = fgColor;
+
+    const dataState = {
+      battery,
+      charging,
+      lowPower,
+      wifi,
+      wifiEnabled,
+      cellularBars,
+      cellularType,
+      cellularEnabled,
+      secondaryCellularBars,
+      secondaryCellularType,
+      secondaryCellularEnabled,
+      airplane,
+      includeAirplaneEntry,
+    };
+
+    const dataObj = makeObj("STStatusBarData", {
+      mainBatteryEntry: () =>
+        makeObj("STStatusBarDataBatteryEntry", {
+          isEnabled: () => true,
+          capacity: () => dataState.battery,
+          state: () => (dataState.charging ? 1 : 0),
+          saverModeActive: () => dataState.lowPower,
+        }),
+      wifiEntry: () =>
+        makeObj("STStatusBarDataIntegerEntry", {
+          isEnabled: () => dataState.wifiEnabled,
+          displayValue: () => dataState.wifi,
+        }),
+      cellularEntry: () =>
+        makeObj("STStatusBarDataCellularEntry", {
+          isEnabled: () => dataState.cellularEnabled,
+          displayValue: () => dataState.cellularBars,
+          type: () => dataState.cellularType,
+        }),
+      secondaryCellularEntry: () =>
+        makeObj("STStatusBarDataCellularEntry", {
+          isEnabled: () => dataState.secondaryCellularEnabled,
+          displayValue: () => dataState.secondaryCellularBars,
+          type: () => dataState.secondaryCellularType,
+        }),
+      ...(dataState.includeAirplaneEntry
+        ? {
+            airplaneModeEntry: () =>
+              makeObj("STStatusBarDataEntry", {
+                isEnabled: () => dataState.airplane,
+              }),
+          }
+        : {}),
+    });
+
+    const barProps = { foregroundColor: fgColor, window: win };
+    const bar = makeViewObj(
+      "STUIStatusBar",
+      { frame: [0, 0, 402, 54], window: win, ...barProps },
+      {
+        foregroundView: () => fg,
+        foregroundColor: () => barProps.foregroundColor,
+        "setForegroundColor:": (c) => {
+          barProps.foregroundColor = c;
+        },
+        currentData: () => dataObj,
+        currentAggregatedData: () => dataObj,
+        layoutSubviews: () => {},
+      }
+    );
+    callRaw(bar, "addSubview:", [fg]);
+
+    // Left clock label (should NOT be hidden)
+    const clock = makeViewObj("STUIStatusBarStringView", {
+      frame: [24, 18, 52, 20],
+      text: "09:41",
+      textColor: fgColor,
+    });
+    callRaw(fg, "addSubview:", [clock]);
+
+    const stockViews = [];
+    let signalView = null;
+    let cellLabelView = null;
+    if (includeStockGlyphs) {
+      if (dualSimView) {
+        // Specifically NO activeColor selector (Issue #65)
+        signalView = makeViewObj("STUIStatusBarDualCellularSignalView", { frame: [302, 21, 20, 14] });
+      } else {
+        signalView = makeViewObj(
+          "STUIStatusBarCellularSignalView",
+          { frame: [302, 21, 18, 14], activeColor: sigColor },
+          { activeColor: () => signalView.__props.activeColor }
+        );
+      }
+      const wifiView = makeViewObj("STUIStatusBarWifiSignalView", { frame: [324, 21, 16, 13] });
+      const battView = makeViewObj("STUIStatusBarBatteryView", { frame: [344, 21, 27, 13] });
+      callRaw(fg, "addSubview:", [signalView]);
+      callRaw(fg, "addSubview:", [wifiView]);
+      callRaw(fg, "addSubview:", [battView]);
+      stockViews.push(signalView, wifiView, battView);
+
+      if (stockCellText) {
+        cellLabelView = makeViewObj("STUIStatusBarStringView", {
+          frame: [323, 19, 20, 15],
+          text: stockCellText,
+          textColor: fgColor,
+        });
+        callRaw(fg, "addSubview:", [cellLabelView]);
+      }
+    }
+
+    return { bar, fg, clock, signalView, cellLabelView, stockViews, dataState, barProps };
+  }
+
+  function start() {
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(TWEAK_SRC, ctx, { filename: "jinsb://com.antigravity.duocluster/tweak.js" });
+  }
+
+  function triggerLayout(bar) {
+    const fn = hooks.get("STUIStatusBar|layoutSubviews");
+    assert.ok(fn, "layoutSubviews hook must be installed");
+    fn(wrap(bar), () => {});
+  }
+
+  function triggerFgColor(bar, color) {
+    const fn = hooks.get("STUIStatusBar|setForegroundColor:");
+    assert.ok(fn, "setForegroundColor: hook must be installed");
+    fn(
+      wrap(bar),
+      () => {
+        bar.__props.foregroundColor = color;
+      },
+      wrap(color)
+    );
+  }
+
+  function triggerStyleAttrs(stringView, textColor) {
+    const fn = hooks.get("STUIStatusBarStringView|applyStyleAttributes:");
+    assert.ok(fn, "applyStyleAttributes: hook must be installed");
+    const attrs = makeObj("STUIStatusBarStyleAttributes", {
+      "valueForKey:": (k) => (k === "textColor" ? textColor : null),
+    });
+    fn(wrap(stringView), () => {}, wrap(attrs));
+  }
+
+  function fireEveryTicks(count = 1) {
+    for (let i = 0; i < count; i++) {
+      for (const t of timers) {
+        if (t.kind === "every" && !t.cancelled) t.fn();
+      }
+    }
+  }
+
+  function fireAfterTimers() {
+    const pending = timers.filter((t) => t.kind === "after" && !t.cancelled);
+    for (const t of pending) {
+      t.cancelled = true;
+      t.fn();
+    }
+  }
+
+  function setPrefs(patch) {
+    Object.assign(state.prefs, patch);
+    for (const fn of prefHandlers) fn();
+  }
+
+  function setSwitch(on) {
+    for (const fn of switchHandlers) fn(on);
+  }
+
+  function getContainer(fg) {
+    return fg.__props.subviews.find((v) => v.__props.tag === 0x44554f31) || null;
+  }
+
+  function getLayers(container) {
+    const [track, progress, dotInactive, dotActive, wifiInactive, wifiActive, wifiDrop, plane, bolt] =
+      container.__props.layer.__props.sublayers;
+    return { track, progress, dotInactive, dotActive, wifiInactive, wifiActive, wifiDrop, plane, bolt };
+  }
+
+  function getLabels(container) {
+    const [pct, net] = container.__props.subviews;
+    return { pct, net };
+  }
+
+  function rgbHex(cgColor) {
+    const m = cgColor.__ptrMeta;
+    const h = (v) => Math.round(v * 255).toString(16).padStart(2, "0");
+    return "#" + h(m.r) + h(m.g) + h(m.b);
+  }
+
+  return {
+    state,
+    logs,
+    goneCalls,
+    errors,
+    stats,
+    txBalance,
+    makeColorObj,
+    makeViewObj,
+    makeStatusBar,
+    start,
+    triggerLayout,
+    triggerFgColor,
+    triggerStyleAttrs,
+    fireEveryTicks,
+    fireAfterTimers,
+    setPrefs,
+    setSwitch,
+    getContainer,
+    getLayers,
+    getLabels,
+    rgbHex,
+  };
+}
+
+test("1. Startup scan renders DuoCluster on iPhone 17 Pro, hides stock glyphs, registers whenGone", () => {
+  const h = createJinsbHarness();
+  const sb = h.makeStatusBar({ battery: 85, wifi: 3, cellularBars: 3 });
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  assert.equal(h.errors.length, 0);
+  assert.equal(h.stats.invalidSelectorCalls.length, 0);
+  assert.equal(h.txBalance.begins, h.txBalance.commits, "CATransaction begin/commit must balance");
+
+  // Stock glyphs hidden, clock untouched
+  assert.equal(sb.clock.__props.hidden, false);
+  for (const sv of sb.stockViews) {
+    assert.equal(sv.__props.hidden, true);
+    assert.ok(
+      h.goneCalls.some((g) => g.oid === sv.__oid && g.sel === "setHidden:" && g.arg === 0),
+      `whenGone restore missing for ${sv.__class}`
+    );
+  }
+
+  const c = h.getContainer(sb.fg);
+  assert.ok(c, "DuoCluster container must be added");
+  assert.equal(c.__props.hidden, false);
+  assert.equal(c.__props.userInteractionEnabled, false);
+  assert.ok(
+    h.goneCalls.some((g) => g.oid === c.__oid && g.sel === "setHidden:" && g.arg === 1),
+    "whenGone hide missing for DuoCluster container"
+  );
+
+  // Frame centered over right cluster (302..371 => midX ~ 336.5, anchorH=13 => sz=26)
+  const [fx, fy, fw, fh] = c.__props.frame;
+  assert.equal(fw, 26);
+  assert.equal(fh, 26);
+  assert.ok(Math.abs(fx + fw / 2 - 336.5) <= 1.0, `unexpected center X: ${fx + fw / 2}`);
+  assert.ok(Math.abs(fy + fh / 2 - 27.5) <= 1.0, `unexpected center Y: ${fy + fh / 2}`);
+
+  const L = h.getLayers(c);
+  const LB = h.getLabels(c);
+  assert.equal(L.track.__props.hidden, false);
+  assert.equal(L.progress.__props.hidden, false);
+  assert.equal(LB.pct.__props.hidden, false);
+  assert.equal(LB.pct.__props.text, "85");
+  assert.equal(L.bolt.__props.hidden, true);
+  assert.equal(L.wifiActive.__props.hidden, false);
+  assert.equal(L.wifiDrop.__props.hidden, false);
+  assert.equal(L.plane.__props.hidden, true);
+  assert.equal(LB.net.__props.hidden, true);
+
+  // 3 active dots + 1 inactive dot
+  assert.equal(L.dotActive.__props.path.__ptrMeta.ops.length, 3);
+  assert.equal(L.dotInactive.__props.path.__ptrMeta.ops.length, 1);
+});
+
+test("2. Dual-SIM (no activeColor selector) never throws or spams logs and honors simMode", () => {
+  const h = createJinsbHarness();
+  const sb = h.makeStatusBar({
+    dualSimView: true,
+    cellularEnabled: true,
+    cellularBars: 1,
+    secondaryCellularEnabled: true,
+    secondaryCellularBars: 4,
+    wifi: 2,
+  });
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  assert.equal(h.stats.dualActiveColorCalls, 0, "must never call activeColor on DualCellularSignalView");
+  assert.equal(h.errors.length, 0);
+  const c = h.getContainer(sb.fg);
+  // Primary mode => 1 bar
+  assert.equal(h.getLayers(c).dotActive.__props.path.__ptrMeta.ops.length, 1);
+
+  h.setPrefs({ simMode: "副卡优先 / Secondary" });
+  assert.equal(h.getLayers(c).dotActive.__props.path.__ptrMeta.ops.length, 4);
+
+  h.setPrefs({ simMode: "取较强信号 / Strongest" });
+  assert.equal(h.getLayers(c).dotActive.__props.path.__ptrMeta.ops.length, 4);
+
+  sb.dataState.cellularBars = 3;
+  sb.dataState.secondaryCellularBars = 2;
+  h.fireEveryTicks(1);
+  assert.equal(h.getLayers(c).dotActive.__props.path.__ptrMeta.ops.length, 3);
+});
+
+test("3. Charging green+bolt, Low Power yellow, and <=20% red battery colors", () => {
+  const h = createJinsbHarness();
+  const sb = h.makeStatusBar({ battery: 60, charging: true });
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  const c = h.getContainer(sb.fg);
+  const L = h.getLayers(c);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#34c759");
+  assert.equal(L.bolt.__props.hidden, false);
+
+  // Turn off bolt switch
+  h.setPrefs({ showBolt: false });
+  assert.equal(L.bolt.__props.hidden, true);
+  h.setPrefs({ showBolt: true });
+
+  // Low power mode (unplugged)
+  sb.dataState.charging = false;
+  sb.dataState.lowPower = true;
+  h.fireEveryTicks(1);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#ffcc00");
+  assert.equal(L.bolt.__props.hidden, true);
+
+  // <= 20% normal mode
+  sb.dataState.lowPower = false;
+  sb.dataState.battery = 18;
+  h.fireEveryTicks(1);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#ff3b30");
+});
+
+test("4. Cellular-only mode shows stock 5GA label and falls back to cellularEntry.type", () => {
+  const h = createJinsbHarness();
+  const sb = h.makeStatusBar({
+    wifiEnabled: false,
+    wifi: -1,
+    cellularEnabled: true,
+    cellularBars: 4,
+    cellularType: 10,
+    stockCellText: "5GA",
+  });
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  const c = h.getContainer(sb.fg);
+  const L = h.getLayers(c);
+  const LB = h.getLabels(c);
+  assert.equal(L.wifiActive.__props.hidden, true);
+  assert.equal(L.wifiDrop.__props.hidden, true);
+  assert.equal(LB.net.__props.hidden, false);
+  assert.equal(LB.net.__props.text, "5GA");
+
+  // Clear stock string to test cellularEntry.type fallback (10 -> "5G")
+  sb.cellLabelView.__props.text = "";
+  h.fireEveryTicks(1);
+  assert.equal(LB.net.__props.text, "5G");
+});
+
+test("5. Airplane mode shows plane silhouette and dims all 4 dots", () => {
+  const h = createJinsbHarness();
+  const sb = h.makeStatusBar({
+    wifiEnabled: false,
+    wifi: -1,
+    cellularEnabled: false,
+    cellularBars: 3,
+    airplane: true,
+  });
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  const c = h.getContainer(sb.fg);
+  const L = h.getLayers(c);
+  const LB = h.getLabels(c);
+  assert.equal(L.plane.__props.hidden, false);
+  assert.equal(L.wifiActive.__props.hidden, true);
+  assert.equal(LB.net.__props.hidden, true);
+  assert.equal(L.dotActive.__props.hidden, true);
+  assert.equal(L.dotInactive.__props.path.__ptrMeta.ops.length, 4);
+});
+
+test("6. Adaptive light/dark switch via setForegroundColor: and applyStyleAttributes: (Issue #82)", () => {
+  const h = createJinsbHarness();
+  const white = h.makeColorObj(1, 1, 1, 1);
+  const black = h.makeColorObj(0, 0, 0, 1);
+  const sb = h.makeStatusBar({ dualSimView: true, fgColor: white });
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  const c = h.getContainer(sb.fg);
+  const L = h.getLayers(c);
+  const LB = h.getLabels(c);
+  assert.equal(h.rgbHex(L.dotActive.__props.fillColor), "#ffffff");
+  assert.ok(Math.abs(L.track.__props.strokeColor.__ptrMeta.a - 0x55 / 255) < 0.01);
+
+  // Switch bar to black (light background app)
+  h.triggerFgColor(sb.bar, black);
+  assert.equal(h.rgbHex(L.dotActive.__props.fillColor), "#000000");
+  assert.equal(LB.pct.__props.textColor.__props.r, 0);
+  assert.ok(Math.abs(L.track.__props.strokeColor.__ptrMeta.a - 0x38 / 255) < 0.01);
+
+  // Switch back to white via style attributes burst
+  h.triggerStyleAttrs(sb.clock, white);
+  h.fireAfterTimers();
+  assert.equal(h.rgbHex(L.dotActive.__props.fillColor), "#ffffff");
+});
+
+test("7. Diff-keyed render cache performs zero setPath: calls when state is unchanged", () => {
+  const h = createJinsbHarness();
+  const sb = h.makeStatusBar({ battery: 72, wifi: 3, cellularBars: 2 });
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  const baseline = h.stats.setPathCalls;
+  assert.ok(baseline > 0, "initial render must draw layers");
+
+  for (let i = 0; i < 5; i++) {
+    h.triggerLayout(sb.bar);
+    h.fireEveryTicks(1);
+  }
+  assert.equal(h.stats.setPathCalls, baseline, "unchanged state must not redraw any CGPath");
+});
+
+test("8. onSwitch(false)/(true) cleanly restores stock glyphs and Lock Screen CC grabber", () => {
+  const h = createJinsbHarness();
+  const sb = h.makeStatusBar();
+  const grabber = h.makeViewObj("UIView", { frame: [340, 50, 40, 4] });
+  const teachable = h.makeViewObj(
+    "CSTeachableMomentsContainerView",
+    { frame: [0, 0, 402, 874] },
+    { controlCenterGrabberContainerView: () => grabber }
+  );
+  h.state.bars.push(sb.bar);
+  h.state.teachableContainers.push(teachable);
+
+  h.start();
+  h.setPrefs({ hideLSGrabber: true });
+
+  const c = h.getContainer(sb.fg);
+  assert.equal(c.__props.hidden, false);
+  assert.equal(grabber.__props.hidden, true);
+  assert.ok(sb.stockViews.every((v) => v.__props.hidden === true));
+
+  h.setSwitch(false);
+  assert.equal(c.__props.hidden, true);
+  assert.equal(grabber.__props.hidden, false);
+  assert.ok(sb.stockViews.every((v) => v.__props.hidden === false));
+
+  h.setSwitch(true);
+  assert.equal(c.__props.hidden, false);
+  assert.equal(grabber.__props.hidden, true);
+  assert.ok(sb.stockViews.every((v) => v.__props.hidden === true));
+});
+
+test("9. Orphan DUO_TAG container is cleaned up and inactive duplicate bar stays hidden", () => {
+  const h = createJinsbHarness();
+  const activeBar = h.makeStatusBar({ includeStockGlyphs: true });
+  const orphan = h.makeViewObj("UIView", { tag: 0x44554f31, frame: [0, 0, 20, 20] });
+  activeBar.fg.__props.subviews.push(orphan);
+  orphan.__props.superview = activeBar.fg;
+
+  const ccBar = h.makeStatusBar({ includeStockGlyphs: false });
+  h.state.bars.push(activeBar.bar, ccBar.bar);
+
+  h.start();
+
+  const matchingTags = activeBar.fg.__props.subviews.filter((v) => v.__props.tag === 0x44554f31);
+  assert.equal(matchingTags.length, 1, "orphan DUO_TAG view must be removed and replaced by exactly one container");
+  assert.equal(matchingTags[0].__props.hidden, false);
+
+  const ccContainer = h.getContainer(ccBar.fg);
+  assert.ok(ccContainer);
+  assert.equal(ccContainer.__props.hidden, true, "inactive status bar must keep DuoCluster hidden");
+});
