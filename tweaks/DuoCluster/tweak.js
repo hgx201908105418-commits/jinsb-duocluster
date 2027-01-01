@@ -1,10 +1,11 @@
-// DuoCluster 1.4.0 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.5.0 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
-//   - All hooks defer work asynchronously via after() so SpringBoard main thread never stalls
-//   - Fixed status-bar right-ear symmetry anchor (never drifts across App splash / Home swipes)
+//   - All hooks defer heavy work asynchronously via after() so SpringBoard main thread never stalls
+//   - Screen-absolute right-ear anchor via UIScreen.mainScreen.bounds.width (identical across Home/Lock/App)
+//   - Instant single-property hide on CCUIStatusBar.prepareForPresentation (zero pull-down ghosting)
 //   - No direct Proxy identity comparison / Map keys (uses isEqual: + DUO_TAG)
 //   - CGPath / CGColor passed opaquely as JSPtr (safe on A19 Pro MTE, jinsb 1.0.11+)
 //   - respondsToSelector: checked & cached before optional getters (fixes Issue #65)
@@ -15,7 +16,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.4.0";
+  const VERSION = "1.5.0";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -31,7 +32,7 @@
   const ARC_END = 388.5;
   const ARC_SWEEP = 237.0;
   const BASE_RING_SIZE = 26.0;
-  const FIXED_RIGHT_CENTER_RATIO = 0.835;
+  const FIXED_RIGHT_CENTER_RATIO = 0.838;
   const RIGHT_REGION_RATIO = 0.52;
   const LEFT_REGION_RATIO = 0.45;
   const MAX_WALK_DEPTH = 8;
@@ -70,6 +71,7 @@
   let pendingCCBars = [];
   let pendingFullGlobal = false;
   let flushScheduled = false;
+  let ccHiddenActive = false;
   let timerTick = 0;
   let lastKnownState = {
     pct: 100,
@@ -664,7 +666,8 @@
   }
 
   function renderWidget(rec, state, tint, sz) {
-    const showBoltNow = !!(state.charging && cfg.showBolt && cfg.showPercent);
+    const showBoltNow = !!(state.charging && cfg.showBolt);
+    const showPctNow = !!(cfg.showPercent && !showBoltNow);
     const wifiConnected = state.wifi >= 0;
     const cellText = !wifiConnected && !state.airplane && cfg.showCellType ? state.cellText : "";
     const tKey = colorKey(tint);
@@ -679,7 +682,7 @@
       cellText,
       tKey,
       cfg.colorMode,
-      cfg.showPercent ? 1 : 0,
+      showPctNow ? 1 : 0,
       showBoltNow ? 1 : 0,
       cfg.showCellType ? 1 : 0,
     ].join("|");
@@ -709,8 +712,8 @@
       const LB = rec.labels;
       const UIFont = safeClass("UIFont");
 
-      // 1) Battery ring & top percentage / bolt
-      if (!cfg.showPercent) {
+      // 1) Battery ring & top percentage OR solo centered charging bolt
+      if (!showPctNow && !showBoltNow) {
         setLayerStroke(L.track, inactiveCol, ringW);
         setLayerPath(L.track, makeArcPath(cx, cy, r, ARC_START, ARC_END));
         if (lvl > 0) {
@@ -724,15 +727,13 @@
       } else {
         let leftTopEnd = 236.0;
         let rightTopStart = 304.0;
-        if (state.pct >= 100 && showBoltNow) {
-          leftTopEnd = 220.0;
-          rightTopStart = 320.0;
-        } else if (state.pct >= 100 || (state.pct >= 10 && showBoltNow)) {
+        if (showBoltNow) {
+          // Tighter 46-degree gap framing the solo centered lightning bolt.
+          leftTopEnd = 247.0;
+          rightTopStart = 293.0;
+        } else if (state.pct >= 100) {
           leftTopEnd = 229.0;
           rightTopStart = 311.0;
-        } else if (showBoltNow) {
-          leftTopEnd = 234.0;
-          rightTopStart = 306.0;
         }
 
         const trackPaths = [
@@ -757,30 +758,25 @@
           safeCall(L.progress, "setHidden:", true);
         }
 
-        const pctText = String(state.pct);
-        const pctFontSize = (showBoltNow && state.pct >= 100 ? 78 : 90) * c.s;
-        const pctFont = safeCall(UIFont, "boldSystemFontOfSize:", pctFontSize);
-        if (pctFont) safeCall(LB.pct, "setFont:", pctFont);
-        safeCall(LB.pct, "setTextColor:", activeCol);
-        safeCall(LB.pct, "setText:", pctText);
-
-        const estH = 108 * c.s;
-        let tw = (pctText.length * 52 + 8) * c.s;
-        const fit = safeCall(LB.pct, "sizeThatFits:", [210 * c.s, estH]);
-        if (fit && fit[0] > 0) tw = clamp(fit[0] + 4 * c.s, 42 * c.s, 175 * c.s);
-
         if (showBoltNow) {
-          const boltW = 50 * c.s;
-          const boltH = 78 * c.s;
-          const gap = 8 * c.s;
-          const totalW = tw + gap + boltW;
-          const left = c.X(DESIGN_CX) - totalW / 2.0;
-          const topY = c.Y(60) - estH / 2.0;
-          safeCall(LB.pct, "setFrame:", [left, topY, tw, estH]);
-          safeCall(LB.pct, "setHidden:", false);
+          safeCall(LB.pct, "setHidden:", true);
+          const boltW = 64 * c.s;
+          const boltH = 96 * c.s;
           setLayerFill(L.bolt, battCol);
-          setLayerPath(L.bolt, makeBoltPath(left + tw + gap, c.Y(60) - boltH / 2.0, boltW, boltH));
+          setLayerPath(L.bolt, makeBoltPath(c.X(DESIGN_CX) - boltW / 2.0, c.Y(56) - boltH / 2.0, boltW, boltH));
         } else {
+          const pctText = String(state.pct);
+          const pctFontSize = 90 * c.s;
+          const pctFont = safeCall(UIFont, "boldSystemFontOfSize:", pctFontSize);
+          if (pctFont) safeCall(LB.pct, "setFont:", pctFont);
+          safeCall(LB.pct, "setTextColor:", activeCol);
+          safeCall(LB.pct, "setText:", pctText);
+
+          const estH = 108 * c.s;
+          let tw = (pctText.length * 52 + 8) * c.s;
+          const fit = safeCall(LB.pct, "sizeThatFits:", [210 * c.s, estH]);
+          if (fit && fit[0] > 0) tw = clamp(fit[0] + 4 * c.s, 42 * c.s, 175 * c.s);
+
           const boxW = Math.max(tw, 80 * c.s);
           safeCall(LB.pct, "setFrame:", [c.X(DESIGN_CX) - boxW / 2.0, c.Y(60) - estH / 2.0, boxW, estH]);
           safeCall(LB.pct, "setHidden:", false);
@@ -1058,10 +1054,26 @@
     if (rec.container && !safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
   }
 
-  function getOrCreateRecord(bar) {
+  function getScreenWidth() {
+    const UIScreen = safeClass("UIScreen");
+    if (UIScreen && responds(UIScreen, "mainScreen")) {
+      const scr = safeCall(UIScreen, "mainScreen");
+      const sb = scr ? safeCall(scr, "bounds") : null;
+      if (sb && sb[2] > 0) return sb[2];
+    }
+    return typeof device !== "undefined" && device.width > 0 ? device.width : 402;
+  }
+
+  function findRecordForBar(bar) {
     for (let i = 0; i < barRecords.length; i++) {
       if (equalObj(barRecords[i].bar, bar)) return barRecords[i];
     }
+    return null;
+  }
+
+  function getOrCreateRecord(bar) {
+    const existing = findRecordForBar(bar);
+    if (existing) return existing;
     const rec = {
       bar,
       host: null,
@@ -1073,6 +1085,7 @@
       lastRenderKey: "",
       lastFrameKey: "",
       lastSize: 0,
+      lastSubCount: -1,
       styleColor: null,
       classified: false,
       roleFinal: false,
@@ -1091,6 +1104,38 @@
     if (typeof txt !== "string") return "";
     const trimmed = txt.trim();
     return CELL_TEXT_RE.test(trimmed) ? trimmed.toUpperCase() : "";
+  }
+
+  function rehideCachedGlyphs(rec) {
+    if (!rec || !rec.hiddenViews.length) return;
+    if (rec.expanded && cfg.ccBehavior === "expand") return;
+    for (let i = 0; i < rec.hiddenViews.length; i++) {
+      const v = rec.hiddenViews[i];
+      if (!safeCall(v, "isHidden")) safeCall(v, "setHidden:", true);
+    }
+  }
+
+  function hideAllContainersForCC() {
+    ccHiddenActive = true;
+    for (let i = 0; i < barRecords.length; i++) {
+      const rec = barRecords[i];
+      if (rec.container && !safeCall(rec.container, "isHidden")) {
+        safeCall(rec.container, "setHidden:", true);
+      }
+    }
+  }
+
+  function restoreContainersAfterCC() {
+    if (!ccHiddenActive) return;
+    ccHiddenActive = false;
+    for (let i = 0; i < barRecords.length; i++) {
+      const rec = barRecords[i];
+      if (rec.expanded && cfg.ccBehavior === "expand") continue;
+      rehideCachedGlyphs(rec);
+      if (rec.container && rec.lastFrameKey && !rec.inCC && safeCall(rec.container, "isHidden")) {
+        safeCall(rec.container, "setHidden:", false);
+      }
+    }
   }
 
   function syncBar(bar, fromTimer, forceFullScan) {
@@ -1117,9 +1162,11 @@
         return;
       }
 
-      // Fast path: skip view-tree walk when cached glyphs and container are still attached.
-      if (!forceFullScan && rec.container && rec.hiddenViews.length > 0 && rec.lastFrameKey && rec.lastSize > 0) {
-        let intact = !!safeCall(rec.container, "superview");
+      // Fast path: skip view-tree walk when cached glyphs, subview count, and container are still intact.
+      if (!forceFullScan && rec.container && rec.host && rec.hiddenViews.length > 0 && rec.lastFrameKey && rec.lastSize > 0) {
+        const hostSubs = safeCall(rec.host, "subviews");
+        const curSubCount = hostSubs ? hostSubs.length : -1;
+        let intact = curSubCount === rec.lastSubCount && !!safeCall(rec.container, "superview");
         if (intact) {
           for (let i = 0; i < rec.hiddenViews.length; i++) {
             const v = rec.hiddenViews[i];
@@ -1132,9 +1179,10 @@
         }
         if (intact) {
           const hasWindow = !!safeCall(bar, "window");
-          if (!hasWindow && !rec.inCC) {
+          const suppressForCC = ccHiddenActive && cfg.ccBehavior === "expand";
+          if ((!hasWindow && !rec.inCC) || suppressForCC) {
             if (!safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
-            if (fromTimer) rec.windowless++;
+            if (fromTimer && !suppressForCC) rec.windowless++;
             return;
           }
           rec.windowless = 0;
@@ -1157,37 +1205,36 @@
         rec.lastRenderKey = "";
         rec.lastFrameKey = "";
         rec.lastSize = 0;
+        rec.lastSubCount = -1;
       } else if (!equalObj(safeCall(rec.container, "superview"), host)) {
         safeCall(host, "addSubview:", rec.container);
       }
 
+      // Uniform screen-absolute X coordinate conversion using UIScreen.mainScreen.bounds.width.
+      const screenW = getScreenWidth();
       const bounds = safeCall(host, "bounds");
-      const screenW = typeof device !== "undefined" && device.width > 0 ? device.width : 402;
       const hostW = bounds && bounds[2] > 0 ? bounds[2] : screenW;
       const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
-      let refW = hostW;
-      let hostOffsetX = 0;
-      if (hostW < screenW - 2) {
-        let topView = host;
-        for (let d = 0; d < 12; d++) {
-          const sv = safeCall(topView, "superview");
+      const win = safeCall(bar, "window");
+      let refView = win;
+      if (!refView) {
+        let cur = host;
+        for (let d = 0; d < 10; d++) {
+          const sv = safeCall(cur, "superview");
           if (!sv) break;
-          topView = sv;
-          const tb = safeCall(topView, "bounds");
+          cur = sv;
+          const tb = safeCall(cur, "bounds");
           if (tb && tb[2] >= screenW - 2) break;
         }
-        const topBounds = !equalObj(topView, host) ? safeCall(topView, "bounds") : null;
-        const hostInTop =
-          topBounds && topBounds[2] >= hostW
-            ? safeCall(host, "convertRect:toView:", [0, 0, hostW, hostH], topView)
-            : null;
-        if (hostInTop && hostInTop.length === 4) {
-          refW = topBounds[2];
-          hostOffsetX = hostInTop[0];
-        }
+        if (!equalObj(cur, host)) refView = cur;
       }
-      const rightEdgeX = refW * RIGHT_REGION_RATIO;
-      const leftEdgeX = refW * LEFT_REGION_RATIO;
+      let hostOffsetX = 0;
+      if (refView) {
+        const conv = safeCall(host, "convertRect:toView:", [0, 0, hostW, hostH], refView);
+        if (conv && conv.length === 4 && Number.isFinite(conv[0])) hostOffsetX = conv[0];
+      }
+      const rightEdgeX = screenW * RIGHT_REGION_RATIO;
+      const leftEdgeX = screenW * LEFT_REGION_RATIO;
 
       const ctx = {
         anyVisible: false,
@@ -1203,6 +1250,8 @@
       };
       walkHost(host, host, rec, hostOffsetX, leftEdgeX, rightEdgeX, ctx, 0);
       rec.cellLabelView = ctx.cellLabelView;
+      const postSubs = safeCall(host, "subviews");
+      rec.lastSubCount = postSubs ? postSubs.length : -1;
 
       // Fallback when the structure is unknown (renamed classes): an expanded bar carries signal on the left.
       if (!rec.roleFinal && !rec.expanded && ctx.hasLeftSignal && ctx.battRect) {
@@ -1214,12 +1263,12 @@
         }
       }
 
-      const hasWindow = !!safeCall(bar, "window");
-      // Control Center's compact copy stays prepared while offscreen, so its first frame already shows the ring.
-      const show = active && ctx.anyVisible && (hasWindow || rec.inCC);
+      const hasWindow = !!win;
+      const suppressForCC = ccHiddenActive && cfg.ccBehavior === "expand";
+      const show = active && ctx.anyVisible && (hasWindow || rec.inCC) && !suppressForCC;
       if (!show) {
         if (!safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
-        if (fromTimer) rec.windowless = hasWindow ? 0 : rec.windowless + 1;
+        if (fromTimer && !suppressForCC) rec.windowless = hasWindow ? 0 : rec.windowless + 1;
         return;
       }
       rec.windowless = 0;
@@ -1227,7 +1276,7 @@
       const state = readStatusData(bar, ctx.stockCellText);
       const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
 
-      // Fixed screen-symmetry anchor: never drifts with dynamic trailing glyph widths (5G/Wi-Fi/splash bars).
+      // Screen-absolute right-ear symmetry anchor: identical X across Home, Lock Screen, App splash, and CC.
       const sz = Math.round(clamp(BASE_RING_SIZE * cfg.scale, 12.0, 64.0));
       const baseY = ctx.battRect
         ? ctx.battRect[1] + ctx.battRect[3] / 2.0
@@ -1235,7 +1284,7 @@
           ? ctx.clockRect[1] + ctx.clockRect[3] / 2.0
           : hostH / 2.0;
       const cy = baseY - cfg.offsetY;
-      const screenCX = refW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX;
+      const screenCX = screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX;
       const cx = screenCX - hostOffsetX;
       const fx = Math.round(cx - sz / 2.0);
       const fy = Math.round(cy - sz / 2.0);
@@ -1409,10 +1458,12 @@
   cfg = readPrefs();
 
   // Only low-frequency, event-driven hooks — NO layoutSubviews / applyStyleAttributes: / hitTest:.
-  // Every hook returns immediately without cross-process IPC; work runs asynchronously via after().
+  // Drawing & tree walks stay async via after(); only tiny single-property visibility guards run inline.
   const hData = installHook("STUIStatusBar", "_updateWithAggregatedData:", (self, orig) => {
     orig();
     if (!active) return;
+    const rec = findRecordForBar(self);
+    if (rec) rehideCachedGlyphs(rec);
     scheduleBarSync(self, false);
   });
 
@@ -1428,20 +1479,36 @@
     scheduleColorSync(self, color);
   });
 
-  // Control Center: pre-warm compact copy once per presentation and reassert after dismissal.
+  // Control Center: synchronously hide ring on prepareForPresentation (single property write, no tree walk)
+  // so no ghosted ring peeks under the native battery during pull-down.
   const hCCPrep = installHook("CCUIStatusBar", "prepareForPresentation", (self, orig) => {
     const res = orig();
-    if (active) scheduleCCPrepare(self);
+    if (active) {
+      if (cfg.ccBehavior === "expand") hideAllContainersForCC();
+      else scheduleCCPrepare(self);
+    }
     return res;
   });
+
+  function onCCDismissed() {
+    if (!active) return;
+    restoreContainersAfterCC();
+    scheduleGlobalSync();
+  }
 
   const hCCDismiss = installHook("CCUIMainViewController", "_endDismissalWithUUID:animated:", (self, orig) => {
     const res = orig();
-    if (active) scheduleGlobalSync();
+    onCCDismissed();
     return res;
   });
 
-  const hasCCHooks = hCCPrep || hCCDismiss;
+  const hCCCleanup = installHook("CCUIOverlayStatusBarPresentationProvider", "cleanupForDismissal", (self, orig) => {
+    const res = orig();
+    onCCDismissed();
+    return res;
+  });
+
+  const hasCCHooks = hCCPrep || hCCDismiss || hCCCleanup;
 
   function syncCCRecords(forceFullScan) {
     const list = barRecords.slice();
@@ -1452,6 +1519,7 @@
 
   onPrefs(() => {
     cfg = readPrefs();
+    ccHiddenActive = false;
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
@@ -1463,6 +1531,7 @@
 
   onSwitch((on) => {
     active = !!on;
+    ccHiddenActive = false;
     if (!active) {
       pendingBars = [];
       pendingColors = [];

@@ -1,7 +1,7 @@
 {
   "id": "com.antigravity.duocluster",
   "name": "DuoCluster",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "Antigravity",
   "section": "Status Bar",
   "only": "bar",
@@ -29,7 +29,7 @@
     },
     {
       "key": "showBolt",
-      "title": "充电时显示闪电 / Charging Bolt",
+      "title": "充电时仅显示居中闪电 / Charging Bolt Only",
       "kind": "switch",
       "default": true
     },

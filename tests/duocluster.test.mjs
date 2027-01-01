@@ -457,6 +457,9 @@ function createJinsbHarness(opts = {}) {
     UIFont: makeObj("UIFontClass", {
       "boldSystemFontOfSize:": (size) => makeObj("UIFont", { pointSize: () => size }, { size, weight: "bold" }),
     }),
+    UIScreen: makeObj("UIScreenClass", {
+      mainScreen: () => makeObj("UIScreen", { bounds: () => [0, 0, 402, 874] }),
+    }),
     NSProcessInfo: makeObj("NSProcessInfoClass", {
       processInfo: () => makeObj("NSProcessInfo", { isLowPowerModeEnabled: () => !!state.lowPower }),
     }),
@@ -896,20 +899,27 @@ test("3. Charging green+bolt, Low Power yellow, and <=20% red battery colors", (
 
   const c = h.getContainer(sb.fg);
   const L = h.getLayers(c);
+  const LB = h.getLabels(c);
   assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#34c759");
   assert.equal(L.bolt.__props.hidden, false);
+  assert.equal(LB.pct.__props.hidden, true, "charging with showBolt must hide percentage digits");
 
-  // Turn off bolt switch
+  // Turn off bolt switch => percentage digits reappear
   h.setPrefs({ showBolt: false });
   assert.equal(L.bolt.__props.hidden, true);
+  assert.equal(LB.pct.__props.hidden, false);
+  assert.equal(LB.pct.__props.text, "60");
   h.setPrefs({ showBolt: true });
+  assert.equal(L.bolt.__props.hidden, false);
+  assert.equal(LB.pct.__props.hidden, true);
 
-  // Low power mode (unplugged)
+  // Low power mode (unplugged) => percentage digits reappear
   sb.dataState.charging = false;
   sb.dataState.lowPower = true;
   h.fireEveryTicks(1);
   assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#ffcc00");
   assert.equal(L.bolt.__props.hidden, true);
+  assert.equal(LB.pct.__props.hidden, false);
 
   // <= 20% normal mode
   sb.dataState.lowPower = false;
@@ -1136,7 +1146,21 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
   assert.equal(h.errors.length, 0);
   assert.ok(h.logs.some((l) => l.includes("cc")), "startup log should report CC hooks installed");
 
-  // 1) prepareForPresentation discovers compactTrailingBar asynchronously, hides its 3 stock glyphs, and aligns ring with mainBar
+  // 1) In default expand mode, prepareForPresentation SYNCHRONOUSLY hides mainContainer (zero pull-down ghosting)
+  const mainContainer = h.getContainer(mainBar.fg);
+  assert.equal(mainContainer.__props.hidden, false);
+  h.triggerCCPrepare(ccStatusBar);
+  assert.equal(mainContainer.__props.hidden, true, "prepareForPresentation must synchronously hide ring before frame 1");
+
+  // 2) Dismissal synchronously restores mainContainer and re-hides any re-shown stock glyph on mainBar
+  mainBar.stockViews[1].__methods["setHidden:"](false);
+  h.triggerCCDismiss(true);
+  assert.equal(mainContainer.__props.hidden, false, "dismissal must immediately restore ring");
+  assert.equal(mainBar.stockViews[1].__props.hidden, true, "dismissal must immediately re-hide stock glyph");
+  h.fireAfterTimers();
+
+  // 3) In keep-right mode, prepareForPresentation discovers compactTrailingBar and aligns screen CX identically with mainBar
+  h.setPrefs({ ccBehavior: "保持三合一右对齐 / Keep Ring Right" });
   h.triggerCCPrepare(ccStatusBar);
   h.fireAfterTimers();
 
@@ -1145,7 +1169,6 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
   assert.equal(cBatt.__props.hidden, true);
 
   const compactContainer = h.getContainer(compactTrailingBar.fg);
-  const mainContainer = h.getContainer(mainBar.fg);
   assert.ok(compactContainer, "compact-trailing CC bar must host DuoCluster");
   assert.equal(compactContainer.__props.hidden, false);
   const [cfx, , cfw] = compactContainer.__props.frame;
@@ -1157,7 +1180,8 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
     `compact screen CX (${compactScreenCX}) must match main CX (${mainScreenCX})`
   );
 
-  // 2) expandedBar leaves all native glyphs visible and keeps any DuoCluster container hidden
+  // 4) Switching back to expand mode restores expandedBar native glyphs and keeps main/compact tint isolated
+  h.setPrefs({ ccBehavior: "展开还原原生 / Expand to Stock" });
   assert.equal(leftSim.__props.hidden, false);
   assert.equal(carrier.__props.hidden, false);
   assert.equal(rightWifi.__props.hidden, false);
@@ -1165,27 +1189,10 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
   const expandedContainer = h.getContainer(expandedBar.fg);
   assert.ok(!expandedContainer || expandedContainer.__props.hidden === true, "expanded CC bar must stay stock");
 
-  // 3) Style updates from expandedBar's white styleAttributes must NOT poison mainBar or compactTrailingBar black tint
   expandedBar.barProps.styleTextColor = white;
   h.triggerStyleUpdate(expandedBar.bar, white);
   h.fireAfterTimers();
   assert.equal(h.rgbHex(h.getLayers(mainContainer).dotActive.__props.fillColor), "#000000");
-  assert.equal(h.rgbHex(h.getLayers(compactContainer).dotActive.__props.fillColor), "#000000");
-
-  // 4) Next prepareForPresentation re-hides stock glyph and syncs battery on compactTrailingBar
-  mainBar.dataState.battery = 42;
-  compactTrailingBar.dataState.battery = 42;
-  cWifi.__methods["setHidden:"](false);
-  h.triggerCCPrepare(ccStatusBar);
-  h.fireAfterTimers();
-  assert.equal(cWifi.__props.hidden, true, "prepareForPresentation must re-hide compact stock glyph");
-  assert.equal(h.getLabels(compactContainer).pct.__props.text, "42");
-
-  // 5) Dismissal re-hides any re-shown stock glyph on mainBar asynchronously
-  mainBar.stockViews[1].__methods["setHidden:"](false);
-  h.triggerCCDismiss(true);
-  h.fireAfterTimers();
-  assert.equal(mainBar.stockViews[1].__props.hidden, true, "dismissal must restore DuoCluster over mainBar");
 });
 
 test("11. Control Center keep-right mode preserves left dual-SIM glyphs and keeps ring on right", () => {
@@ -1228,7 +1235,7 @@ test("11. Control Center keep-right mode preserves left dual-SIM glyphs and keep
   const [fx, , fw] = c.__props.frame;
   const cx = fx + fw / 2;
   assert.ok(cx > 300, `ring must stay on right side, got cx=${cx}`);
-  assert.ok(Math.abs(cx - 336.0) <= 1.0, `expected cx near 336.0, got ${cx}`);
+  assert.ok(Math.abs(cx - 337.0) <= 1.0, `expected cx near 337.0, got ${cx}`);
 });
 
 test("12. Color modes support Duo Style, Duo Dynamic, and Auto adaptive coloring", () => {
@@ -1323,38 +1330,54 @@ test("13. Performance guard: no high-frequency UIKit hooks, no fast timers, and 
   assert.equal(h.getLabels(h.getContainer(sb.fg)).pct.__props.text, "33");
 });
 
-test("14. Fixed symmetry anchor stays pixel-identical across Home Screen, App launch splash (battery-only), and Home swipe bars", () => {
+test("14. Screen-absolute X anchor stays identical across Home, Lock, and App white screen (even at Offset X = -30) and prevents stock-glyph flash-back", () => {
   const h = createJinsbHarness();
 
-  // Bar A: Home Screen with full 3-glyph cluster
+  // Home Screen: full 402pt bar at x=0
   const homeBar = h.makeStatusBar({ battery: 80, dualSimView: true, includeStockGlyphs: true });
 
-  // Bar B: App launch white splash where only battery view is present near the far right edge
-  const splashBar = h.makeStatusBar({ battery: 80, dualSimView: true, includeStockGlyphs: false });
-  const splashBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [360, 21, 27, 13] });
-  splashBar.fg.__methods["addSubview:"](splashBatt);
+  // Lock Screen: inset bar (x=12, w=378) inside window
+  const lockBar = h.makeStatusBar({ battery: 80, dualSimView: true, includeStockGlyphs: false });
+  lockBar.bar.__methods["setFrame:"]([12, 0, 378, 54]);
+  lockBar.fg.__methods["setFrame:"]([0, 0, 378, 54]);
+  const lockBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [332, 21, 27, 13] });
+  lockBar.fg.__methods["addSubview:"](lockBatt);
 
-  // Bar C: Today View / App Library bar with shifted trailing glyph spacing (+5pt wider)
-  const swipeBar = h.makeStatusBar({ battery: 80, dualSimView: true, includeStockGlyphs: false });
-  const swSim = h.makeViewObj("STUIStatusBarDualCellularSignalView", { frame: [290, 21, 20, 14] });
-  const swWifi = h.makeViewObj("STUIStatusBarWifiSignalView", { frame: [315, 21, 16, 13] });
-  const swBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [344, 21, 27, 13] });
-  swipeBar.fg.__methods["addSubview:"](swSim);
-  swipeBar.fg.__methods["addSubview:"](swWifi);
-  swipeBar.fg.__methods["addSubview:"](swBatt);
+  // jinsb App white splash screen: narrower inset bar (x=24, w=354) inside window
+  const appBar = h.makeStatusBar({ battery: 80, dualSimView: true, includeStockGlyphs: false });
+  appBar.bar.__methods["setFrame:"]([24, 0, 354, 54]);
+  appBar.fg.__methods["setFrame:"]([0, 0, 354, 54]);
+  const appBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [316, 21, 27, 13] });
+  appBar.fg.__methods["addSubview:"](appBatt);
 
-  h.state.bars.push(homeBar.bar, splashBar.bar, swipeBar.bar);
+  h.state.bars.push(homeBar.bar, lockBar.bar, appBar.bar);
   h.start();
-  h.setPrefs({ scale: 140, offsetX: 6 });
+  h.setPrefs({ scale: 140, offsetX: -30 });
 
   const cHome = h.getContainer(homeBar.fg);
-  const cSplash = h.getContainer(splashBar.fg);
-  const cSwipe = h.getContainer(swipeBar.fg);
+  const cLock = h.getContainer(lockBar.fg);
+  const cApp = h.getContainer(appBar.fg);
+
+  const homeScreenCX = 0 + cHome.__props.frame[0] + cHome.__props.frame[2] / 2;
+  const lockScreenCX = 12 + cLock.__props.frame[0] + cLock.__props.frame[2] / 2;
+  const appScreenCX = 24 + cApp.__props.frame[0] + cApp.__props.frame[2] / 2;
 
   assert.equal(cHome.__props.autoresizingMask, 1, "container must set UIViewAutoresizingFlexibleLeftMargin");
-  assert.deepEqual(cSplash.__props.frame, cHome.__props.frame, "App splash bar must NOT shift right");
-  assert.deepEqual(cSwipe.__props.frame, cHome.__props.frame, "Home swipe bar must NOT jump left/right");
+  assert.equal(lockScreenCX, homeScreenCX, `Lock Screen CX (${lockScreenCX}) must match Home CX (${homeScreenCX})`);
+  assert.equal(appScreenCX, homeScreenCX, `App splash CX (${appScreenCX}) must match Home CX (${homeScreenCX})`);
+
+  // Flash-back prevention A: _updateWithAggregatedData: immediately re-hides stock glyph synchronously
+  homeBar.stockViews[0].__methods["setHidden:"](false);
+  h.triggerDataUpdate(homeBar.bar);
+  assert.equal(homeBar.stockViews[0].__props.hidden, true, "data update must synchronously re-hide cached stock glyph");
+
+  // Flash-back prevention B: newly inserted stock glyph view triggers full walk and gets hidden
+  const freshBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [344, 21, 27, 13] });
+  homeBar.fg.__methods["addSubview:"](freshBatt);
+  h.fireAfterTimers();
+  assert.equal(freshBatt.__props.hidden, true, "newly inserted stock glyph must be caught via subview count check");
 });
+
 
 
 

@@ -11,7 +11,7 @@
   - 仅蜂窝网络时在中心显示 `5G` / `5GA` / `5G+` / `LTE` / `4G` 等制式（优先读取系统原状态栏文本，兜底映射 `STStatusBarDataCellularEntry.type`）。
 - **双卡兼容**：针对 `STUIStatusBarDualCellularSignalView` 没有 `activeColor` 的情况做了 `respondsToSelector:` 检查与缓存（规避 `jinsb` Issue #65 日志刷屏），并支持在设置中切换主卡优先、副卡优先或取较强信号。
 - **亮暗自适应与零卡顿低开销**：仅 Hook 低频事件（`STUIStatusBar._updateWithAggregatedData:` / `_updateStyleAttributes` / `setForegroundColor:`），不 Hook `layoutSubviews` 或 `STUIStatusBarStringView.applyStyleAttributes:`；所有 Hook 回调内不做同步跨进程树遍历，全部通过 `after()` 异步防抖刷新，并内置缓存快速路径与 5 秒轻量兜底轮询，彻底避免拖慢桌面点击和滑动响应。
-- **固定对称锚点防偏移**：圆环 X 坐标与基准尺寸统一锚定状态栏固定右耳对称位置（`refW × 0.835 + offsetX` + `UIViewAutoresizingFlexibleLeftMargin`），不依赖会随 5G/Wi‑Fi 或启动白屏变化的原生子视图宽度，切换 App 白屏、左右滑屏进负一屏/App 资源库均稳固不跳动。
+- **屏幕绝对对称锚点防偏移**：统一按 `UIScreen.mainScreen.bounds.width`（`screenW × 0.838 + offsetX`）换算到当前 `STUIStatusBar` 坐标并设置 `UIViewAutoresizingFlexibleLeftMargin`，在桌面、锁屏、App 白屏与负一屏/App 资源库之间保持像素级一致。
 - **安全还原**：为隐藏的原生视图、可选隐藏的锁屏右上角控制中心横条以及自绘容器都注册了 `whenGone()`；关闭插件或退出 `jinsb` 后会自动恢复原生状态栏。
 
 ## 兼容要求
