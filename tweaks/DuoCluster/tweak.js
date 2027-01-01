@@ -1,9 +1,10 @@
-// DuoCluster 1.3.0 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.4.0 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
 //   - All hooks defer work asynchronously via after() so SpringBoard main thread never stalls
+//   - Fixed status-bar right-ear symmetry anchor (never drifts across App splash / Home swipes)
 //   - No direct Proxy identity comparison / Map keys (uses isEqual: + DUO_TAG)
 //   - CGPath / CGColor passed opaquely as JSPtr (safe on A19 Pro MTE, jinsb 1.0.11+)
 //   - respondsToSelector: checked & cached before optional getters (fixes Issue #65)
@@ -14,7 +15,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.3.0";
+  const VERSION = "1.4.0";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -29,9 +30,12 @@
   const ARC_START = 151.5;
   const ARC_END = 388.5;
   const ARC_SWEEP = 237.0;
+  const BASE_RING_SIZE = 26.0;
+  const FIXED_RIGHT_CENTER_RATIO = 0.835;
   const RIGHT_REGION_RATIO = 0.52;
   const LEFT_REGION_RATIO = 0.45;
   const MAX_WALK_DEPTH = 8;
+  const CLOCK_TEXT_RE = /^\d{1,2}:\d{2}/;
 
   // Fallback mapping when stock cellular type string isn't visible.
   const CELL_TYPE_MAP = {
@@ -634,6 +638,7 @@
     safeCall(container, "setOpaque:", false);
     safeCall(container, "setUserInteractionEnabled:", false);
     safeCall(container, "setClipsToBounds:", false);
+    safeCall(container, "setAutoresizingMask:", 1); // UIViewAutoresizingFlexibleLeftMargin
     safeCall(container, "setBackgroundColor:", safeCall(safeClass("UIColor"), "clearColor"));
     safeCall(container, "setHidden:", true);
     safeCall(host, "addSubview:", container);
@@ -995,6 +1000,10 @@
           if (rightRegion) ctx.rightLblColor = tc;
           else if (!ctx.anyLblColor) ctx.anyLblColor = tc;
         }
+        if (leftRegion && !ctx.clockRect && r && r[3] > 1.0 && responds(sub, "text")) {
+          const txt = safeCall(sub, "text");
+          if (typeof txt === "string" && CLOCK_TEXT_RE.test(txt.trim())) ctx.clockRect = r;
+        }
         if (rightRegion && !ctx.stockCellText && responds(sub, "text")) {
           const txt = safeCall(sub, "text");
           if (typeof txt === "string") {
@@ -1153,21 +1162,30 @@
       }
 
       const bounds = safeCall(host, "bounds");
-      const hostW = bounds && bounds[2] > 0 ? bounds[2] : (typeof device !== "undefined" ? device.width : 402);
+      const screenW = typeof device !== "undefined" && device.width > 0 ? device.width : 402;
+      const hostW = bounds && bounds[2] > 0 ? bounds[2] : screenW;
       const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
-      let topView = host;
-      for (let d = 0; d < 12; d++) {
-        const sv = safeCall(topView, "superview");
-        if (!sv) break;
-        topView = sv;
+      let refW = hostW;
+      let hostOffsetX = 0;
+      if (hostW < screenW - 2) {
+        let topView = host;
+        for (let d = 0; d < 12; d++) {
+          const sv = safeCall(topView, "superview");
+          if (!sv) break;
+          topView = sv;
+          const tb = safeCall(topView, "bounds");
+          if (tb && tb[2] >= screenW - 2) break;
+        }
+        const topBounds = !equalObj(topView, host) ? safeCall(topView, "bounds") : null;
+        const hostInTop =
+          topBounds && topBounds[2] >= hostW
+            ? safeCall(host, "convertRect:toView:", [0, 0, hostW, hostH], topView)
+            : null;
+        if (hostInTop && hostInTop.length === 4) {
+          refW = topBounds[2];
+          hostOffsetX = hostInTop[0];
+        }
       }
-      const topBounds = !equalObj(topView, host) ? safeCall(topView, "bounds") : null;
-      const hostInTop =
-        topBounds && topBounds[2] >= hostW
-          ? safeCall(host, "convertRect:toView:", [0, 0, hostW, hostH], topView)
-          : null;
-      const refW = hostInTop && hostInTop.length === 4 ? topBounds[2] : hostW;
-      const hostOffsetX = hostInTop && hostInTop.length === 4 ? hostInTop[0] : 0;
       const rightEdgeX = refW * RIGHT_REGION_RATIO;
       const leftEdgeX = refW * LEFT_REGION_RATIO;
 
@@ -1176,6 +1194,7 @@
         hasLeftSignal: false,
         cluster: null,
         battRect: null,
+        clockRect: null,
         sigColor: null,
         rightLblColor: null,
         anyLblColor: null,
@@ -1208,11 +1227,16 @@
       const state = readStatusData(bar, ctx.stockCellText);
       const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
 
-      const anchorH = ctx.battRect ? ctx.battRect[3] : ctx.cluster ? ctx.cluster[3] : 13.0;
-      const base = clamp(anchorH * 2.0, 20.0, 36.0);
-      const sz = Math.round(clamp(base * cfg.scale, 12.0, 64.0));
-      const cy = (ctx.battRect ? ctx.battRect[1] + ctx.battRect[3] / 2.0 : ctx.cluster ? ctx.cluster[1] + ctx.cluster[3] / 2.0 : hostH / 2.0) - cfg.offsetY;
-      const cx = (ctx.cluster && ctx.cluster[2] > 1.0 ? ctx.cluster[0] + ctx.cluster[2] / 2.0 : hostW - sz / 2.0 - 10.0) + cfg.offsetX;
+      // Fixed screen-symmetry anchor: never drifts with dynamic trailing glyph widths (5G/Wi-Fi/splash bars).
+      const sz = Math.round(clamp(BASE_RING_SIZE * cfg.scale, 12.0, 64.0));
+      const baseY = ctx.battRect
+        ? ctx.battRect[1] + ctx.battRect[3] / 2.0
+        : ctx.clockRect
+          ? ctx.clockRect[1] + ctx.clockRect[3] / 2.0
+          : hostH / 2.0;
+      const cy = baseY - cfg.offsetY;
+      const screenCX = refW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX;
+      const cx = screenCX - hostOffsetX;
       const fx = Math.round(cx - sz / 2.0);
       const fy = Math.round(cy - sz / 2.0);
       const frameKey = fx + "," + fy + "," + sz;

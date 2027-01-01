@@ -367,6 +367,10 @@ function createJinsbHarness(opts = {}) {
         "setClipsToBounds:": (c) => {
           props.clipsToBounds = !!c;
         },
+        autoresizingMask: () => props.autoresizingMask || 0,
+        "setAutoresizingMask:": (m) => {
+          props.autoresizingMask = m;
+        },
         backgroundColor: () => props.backgroundColor,
         "setBackgroundColor:": (c) => {
           props.backgroundColor = c;
@@ -1224,7 +1228,7 @@ test("11. Control Center keep-right mode preserves left dual-SIM glyphs and keep
   const [fx, , fw] = c.__props.frame;
   const cx = fx + fw / 2;
   assert.ok(cx > 300, `ring must stay on right side, got cx=${cx}`);
-  assert.ok(Math.abs(cx - 347.5) <= 1.0, `expected cx near 347.5, got ${cx}`);
+  assert.ok(Math.abs(cx - 336.0) <= 1.0, `expected cx near 336.0, got ${cx}`);
 });
 
 test("12. Color modes support Duo Style, Duo Dynamic, and Auto adaptive coloring", () => {
@@ -1318,5 +1322,39 @@ test("13. Performance guard: no high-frequency UIKit hooks, no fast timers, and 
   assert.ok(h.stats.setPathCalls > beforePaths, "deferred after() flush must apply pending update");
   assert.equal(h.getLabels(h.getContainer(sb.fg)).pct.__props.text, "33");
 });
+
+test("14. Fixed symmetry anchor stays pixel-identical across Home Screen, App launch splash (battery-only), and Home swipe bars", () => {
+  const h = createJinsbHarness();
+
+  // Bar A: Home Screen with full 3-glyph cluster
+  const homeBar = h.makeStatusBar({ battery: 80, dualSimView: true, includeStockGlyphs: true });
+
+  // Bar B: App launch white splash where only battery view is present near the far right edge
+  const splashBar = h.makeStatusBar({ battery: 80, dualSimView: true, includeStockGlyphs: false });
+  const splashBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [360, 21, 27, 13] });
+  splashBar.fg.__methods["addSubview:"](splashBatt);
+
+  // Bar C: Today View / App Library bar with shifted trailing glyph spacing (+5pt wider)
+  const swipeBar = h.makeStatusBar({ battery: 80, dualSimView: true, includeStockGlyphs: false });
+  const swSim = h.makeViewObj("STUIStatusBarDualCellularSignalView", { frame: [290, 21, 20, 14] });
+  const swWifi = h.makeViewObj("STUIStatusBarWifiSignalView", { frame: [315, 21, 16, 13] });
+  const swBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [344, 21, 27, 13] });
+  swipeBar.fg.__methods["addSubview:"](swSim);
+  swipeBar.fg.__methods["addSubview:"](swWifi);
+  swipeBar.fg.__methods["addSubview:"](swBatt);
+
+  h.state.bars.push(homeBar.bar, splashBar.bar, swipeBar.bar);
+  h.start();
+  h.setPrefs({ scale: 140, offsetX: 6 });
+
+  const cHome = h.getContainer(homeBar.fg);
+  const cSplash = h.getContainer(splashBar.fg);
+  const cSwipe = h.getContainer(swipeBar.fg);
+
+  assert.equal(cHome.__props.autoresizingMask, 1, "container must set UIViewAutoresizingFlexibleLeftMargin");
+  assert.deepEqual(cSplash.__props.frame, cHome.__props.frame, "App splash bar must NOT shift right");
+  assert.deepEqual(cSwipe.__props.frame, cHome.__props.frame, "Home swipe bar must NOT jump left/right");
+});
+
 
 
