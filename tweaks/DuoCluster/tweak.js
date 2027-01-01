@@ -1,4 +1,4 @@
-// DuoCluster 1.6.1 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.2 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.1";
+  const VERSION = "1.6.2";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -155,7 +155,7 @@
     if (a === b) return true;
     if (!a || !b) return false;
     try {
-      return safeCall(a, "isEqual:", b) === true;
+      return !!safeCall(a, "isEqual:", b);
     } catch (_) {
       return false;
     }
@@ -1294,7 +1294,10 @@
 
       const host = (responds(bar, "foregroundView") ? safeCall(bar, "foregroundView") : null) || bar;
       if (!rec.container || !equalObj(rec.host, host)) {
-        if (rec.container) restoreBarViews(rec, "host_rebuilt");
+        if (rec.container) {
+          safeCall(rec.container, "removeFromSuperview");
+          rec.hiddenViews = [];
+        }
         const w = createWidget(host);
         rec.host = host;
         rec.container = w.container;
@@ -1428,12 +1431,19 @@
       const kept = [];
       for (let i = 0; i < barRecords.length; i++) {
         const rec = barRecords[i];
-        // Control Center reuses its status bars for every presentation: keep them prepared while offscreen.
+        const hasWin = !!safeCall(rec.bar, "window");
         if (rec.inCC) {
-          kept.push(rec);
+          const hasSuper = !!safeCall(rec.bar, "superview");
+          if (!hasWin && !hasSuper) rec.windowless++;
+          else rec.windowless = 0;
+          if (rec.windowless >= 2) {
+            restoreBarViews(rec, "prune_cc");
+            if (rec.container) safeCall(rec.container, "removeFromSuperview");
+          } else {
+            kept.push(rec);
+          }
           continue;
         }
-        const hasWin = !!safeCall(rec.bar, "window");
         if (!hasWin) rec.windowless++;
         else rec.windowless = 0;
         if (rec.windowless >= 12) {
