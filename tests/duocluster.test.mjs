@@ -731,6 +731,12 @@ function createJinsbHarness(opts = {}) {
     fn(wrap(ccVC), () => {}, null, animated);
   }
 
+  function triggerCCCleanup() {
+    const fn = hooks.get("CCUIOverlayStatusBarPresentationProvider|cleanupForDismissal");
+    assert.ok(fn, "CC cleanupForDismissal hook must be installed");
+    fn(wrap(makeObj("CCUIOverlayStatusBarPresentationProvider", {})), () => {});
+  }
+
   function fireEveryTicks(count = 1) {
     for (let i = 0; i < count; i++) {
       for (const t of timers) {
@@ -795,6 +801,7 @@ function createJinsbHarness(opts = {}) {
     triggerStyleUpdate,
     triggerCCPrepare,
     triggerCCDismiss,
+    triggerCCCleanup,
     fireEveryTicks,
     fireAfterTimers,
     setPrefs,
@@ -1377,6 +1384,43 @@ test("14. Screen-absolute X anchor stays identical across Home, Lock, and App wh
   h.fireAfterTimers();
   assert.equal(freshBatt.__props.hidden, true, "newly inserted stock glyph must be caught via subview count check");
 });
+
+test("15. CC dismissal re-hides stock glyphs even after cleanupForDismissal, and Lock <-> Home bars keep independent visibility", () => {
+  const h = createJinsbHarness();
+  const homeBar = h.makeStatusBar({ battery: 82, dualSimView: true });
+  const lockBar = h.makeStatusBar({ battery: 82, dualSimView: true });
+  const ccStatusBar = h.makeViewObj("CCUIStatusBar", { frame: [0, 0, 402, 54] });
+
+  h.state.bars.push(homeBar.bar, lockBar.bar);
+  h.start();
+
+  const cHome = h.getContainer(homeBar.fg);
+  const cLock = h.getContainer(lockBar.fg);
+  assert.equal(cHome.__props.hidden, false);
+  assert.equal(cLock.__props.hidden, false);
+
+  // 1) CC open -> cleanupForDismissal -> iOS resets native battery hidden=NO -> _endDismissalWithUUID:animated:
+  const pathsBefore = h.stats.setPathCalls;
+  h.triggerCCPrepare(ccStatusBar);
+  assert.equal(cHome.__props.hidden, true);
+  h.triggerCCCleanup();
+  // Simulate iOS re-showing native battery and hiding ring right before _endDismissalWithUUID:animated:
+  homeBar.stockViews[2].__methods["setHidden:"](false);
+  cHome.__methods["setHidden:"](true);
+  h.triggerCCDismiss(true);
+
+  assert.equal(homeBar.stockViews[2].__props.hidden, true, "_endDismissalWithUUID:animated: must synchronously re-hide native battery");
+  assert.equal(cHome.__props.hidden, false, "_endDismissalWithUUID:animated: must synchronously restore ringView");
+  assert.equal(h.stats.setPathCalls, pathsBefore, "dismissal hooks must perform zero synchronous redraws");
+  h.fireAfterTimers();
+
+  // 2) Lock <-> Home transition: detaching homeBar from window and ticking timer must NOT hide cHome
+  homeBar.bar.__props.window = null;
+  h.fireEveryTicks(3);
+  assert.equal(cHome.__props.hidden, false, "temporarily windowless Home bar must keep its ring ready for instant unlock");
+  assert.equal(cLock.__props.hidden, false, "Lock bar visibility must remain independent");
+});
+
 
 
 

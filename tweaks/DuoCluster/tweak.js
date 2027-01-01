@@ -1,4 +1,4 @@
-// DuoCluster 1.5.0 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.5.1 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
@@ -16,7 +16,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.5.0";
+  const VERSION = "1.5.1";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -1091,6 +1091,7 @@
       roleFinal: false,
       inCC: false,
       expanded: false,
+      hiddenByCC: false,
       windowless: 0,
       inLayout: false,
     };
@@ -1121,18 +1122,25 @@
       const rec = barRecords[i];
       if (rec.container && !safeCall(rec.container, "isHidden")) {
         safeCall(rec.container, "setHidden:", true);
+        rec.hiddenByCC = true;
       }
     }
   }
 
+  // Always run synchronously on dismissal (both cleanupForDismissal and _endDismissalWithUUID:animated:):
+  // single-property writes on already-cached references only — zero walkHost, zero views(), zero redraws.
   function restoreContainersAfterCC() {
-    if (!ccHiddenActive) return;
     ccHiddenActive = false;
     for (let i = 0; i < barRecords.length; i++) {
       const rec = barRecords[i];
-      if (rec.expanded && cfg.ccBehavior === "expand") continue;
+      if (rec.expanded && cfg.ccBehavior === "expand") {
+        rec.hiddenByCC = false;
+        continue;
+      }
       rehideCachedGlyphs(rec);
-      if (rec.container && rec.lastFrameKey && !rec.inCC && safeCall(rec.container, "isHidden")) {
+      const shouldRestore = rec.hiddenByCC || (!rec.inCC && rec.hiddenViews.length > 0 && !!rec.lastFrameKey);
+      rec.hiddenByCC = false;
+      if (shouldRestore && rec.container && safeCall(rec.container, "isHidden")) {
         safeCall(rec.container, "setHidden:", false);
       }
     }
@@ -1180,12 +1188,21 @@
         if (intact) {
           const hasWindow = !!safeCall(bar, "window");
           const suppressForCC = ccHiddenActive && cfg.ccBehavior === "expand";
-          if ((!hasWindow && !rec.inCC) || suppressForCC) {
-            if (!safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
-            if (fromTimer && !suppressForCC) rec.windowless++;
+          if (suppressForCC) {
+            if (!safeCall(rec.container, "isHidden")) {
+              safeCall(rec.container, "setHidden:", true);
+              rec.hiddenByCC = true;
+            }
+            return;
+          }
+          // Keep cached container visible even if temporarily windowless (Lock <-> Home transition)
+          // so the bar shows its ring immediately on frame 0 when re-attached.
+          if (!hasWindow && !rec.inCC) {
+            if (fromTimer) rec.windowless++;
             return;
           }
           rec.windowless = 0;
+          rec.hiddenByCC = false;
           if (safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", false);
           const state = readStatusData(bar, readCachedCellText(rec));
           const tint = resolveTint(bar, null, null, null, rec);
@@ -1265,13 +1282,25 @@
 
       const hasWindow = !!win;
       const suppressForCC = ccHiddenActive && cfg.ccBehavior === "expand";
-      const show = active && ctx.anyVisible && (hasWindow || rec.inCC) && !suppressForCC;
-      if (!show) {
+      if (!ctx.anyVisible) {
         if (!safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
-        if (fromTimer && !suppressForCC) rec.windowless = hasWindow ? 0 : rec.windowless + 1;
+        if (fromTimer) rec.windowless = hasWindow ? 0 : rec.windowless + 1;
+        return;
+      }
+      if (suppressForCC) {
+        if (!safeCall(rec.container, "isHidden")) {
+          safeCall(rec.container, "setHidden:", true);
+          rec.hiddenByCC = true;
+        }
+        return;
+      }
+      if (!hasWindow && !rec.inCC) {
+        if (fromTimer) rec.windowless++;
+        if (!rec.lastFrameKey && !safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
         return;
       }
       rec.windowless = 0;
+      rec.hiddenByCC = false;
 
       const state = readStatusData(bar, ctx.stockCellText);
       const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
@@ -1334,7 +1363,7 @@
         const hasWin = !!safeCall(rec.bar, "window");
         if (!hasWin) rec.windowless++;
         else rec.windowless = 0;
-        if (rec.windowless >= 3) {
+        if (rec.windowless >= 12) {
           restoreBarViews(rec);
           if (rec.container) safeCall(rec.container, "removeFromSuperview");
         } else {
@@ -1463,7 +1492,19 @@
     orig();
     if (!active) return;
     const rec = findRecordForBar(self);
-    if (rec) rehideCachedGlyphs(rec);
+    if (rec) {
+      rehideCachedGlyphs(rec);
+      if (
+        !(ccHiddenActive && cfg.ccBehavior === "expand") &&
+        !(rec.expanded && cfg.ccBehavior === "expand") &&
+        rec.container &&
+        rec.lastFrameKey &&
+        rec.hiddenViews.length > 0 &&
+        safeCall(rec.container, "isHidden")
+      ) {
+        safeCall(rec.container, "setHidden:", false);
+      }
+    }
     scheduleBarSync(self, false);
   });
 
