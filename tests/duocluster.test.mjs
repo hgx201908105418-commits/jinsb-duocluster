@@ -798,6 +798,27 @@ function createJinsbHarness(opts = {}) {
     fn(wrap(ccVC), () => {}, animated);
   }
 
+  function triggerSBCCWillPresent() {
+    const fn = hooks.get("SBControlCenterController|_willPresent");
+    assert.ok(fn, "SBControlCenterController _willPresent hook must be installed");
+    sbCCProps.isVisible = true;
+    fn(wrap(sbCCController), () => {});
+  }
+
+  function triggerSBCCWillDismiss() {
+    const fn = hooks.get("SBControlCenterController|_willDismiss");
+    assert.ok(fn, "SBControlCenterController _willDismiss hook must be installed");
+    // Note: during dismissal start, SBCC.isVisible is still true until _didDismiss!
+    fn(wrap(sbCCController), () => {});
+  }
+
+  function triggerCCBeginDismissal(animated = true, interactive = true) {
+    const fn = hooks.get("CCUIMainViewController|_beginDismissalAnimated:interactive:");
+    assert.ok(fn, "CCUIMainViewController _beginDismissalAnimated:interactive: hook must be installed");
+    ccVCProps.presentationState = 3;
+    fn(wrap(ccVC), () => {}, animated, interactive);
+  }
+
   function triggerSBCCDidDismiss() {
     const fn = hooks.get("SBControlCenterController|_didDismiss");
     assert.ok(fn, "SBControlCenterController _didDismiss hook must be installed");
@@ -875,6 +896,9 @@ function createJinsbHarness(opts = {}) {
     triggerCCAppear,
     triggerCCDismiss,
     triggerCCDisappear,
+    triggerSBCCWillPresent,
+    triggerSBCCWillDismiss,
+    triggerCCBeginDismissal,
     triggerSBCCDidDismiss,
     fireEveryTicks,
     fireAfterTimers,
@@ -1694,6 +1718,111 @@ test("18. Never prunes win=nil Home/Lock/Switcher bars to showRing=0, blocks isC
   assert.equal(dynamic6th.__props.hidden, true, "dynamically added 6th native subview must be hidden on showRing=1");
   assert.ok(ccCompactBar.stockViews.every((v) => v.__props.hidden === false), "isCCBar=true must stay showRing=0 after cc_view_disappear");
 });
+
+test("19. Early CC dismissal restore on _willDismiss / state=3 restores SBStatusBarWindow first without mid-animation bounce, and caps detached win=nil pool without showRing=0", () => {
+  const h = createJinsbHarness({ numericBool: true });
+
+  // bar=1: SBStatusBarWindow (highest priority)
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] });
+  const mainBar = h.makeStatusBar({ battery: 92, dualSimView: true });
+  mainBar.bar.__props.window = sbWin;
+
+  // bar=2: SBCoverSheetWindow
+  const lockWin = h.makeViewObj("SBCoverSheetWindow", { frame: [0, 0, 402, 874] });
+  const lockBar = h.makeStatusBar({ battery: 92, dualSimView: true });
+  lockBar.bar.__props.window = lockWin;
+
+  // bar=3: SBControlCenterWindow (must stay showRing=0 always)
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
+  const ccBar = h.makeStatusBar({ battery: 92, dualSimView: true });
+  ccBar.bar.__props.window = ccWin;
+
+  // Push lockBar BEFORE mainBar to prove priority ordering still restores SBStatusBarWindow first!
+  h.state.bars.push(lockBar.bar, mainBar.bar, ccBar.bar);
+  h.start();
+
+  const cMain = h.getContainer(mainBar.fg);
+  const cLock = h.getContainer(lockBar.fg);
+  assert.equal(cMain.__props.hidden, false);
+  assert.equal(cLock.__props.hidden, false);
+  assert.ok(!h.getContainer(ccBar.fg), "CC bar must never mount container");
+
+  // Spawn 8 historical detached win=nil non-CC bars to simulate prearm_pool growth
+  const detachedBars = [];
+  for (let i = 0; i < 8; i++) {
+    const db = h.makeStatusBar({ battery: 92, dualSimView: true });
+    db.bar.__props.window = null;
+    detachedBars.push(db);
+    h.triggerDataUpdate(db.bar);
+  }
+  h.fireAfterTimers();
+  const detachedContainers = detachedBars.map((db) => h.getContainer(db.fg));
+  assert.ok(detachedContainers.every((c) => c && c.__props.hidden === false), "detached pool bars start pre-armed");
+
+  // Open CC via _willPresent -> mainBar & lockBar hide ring
+  h.triggerSBCCWillPresent();
+  assert.equal(cMain.__props.hidden, true, "CC present hides mainBar ring");
+  assert.equal(cLock.__props.hidden, true, "CC present hides lockBar ring");
+
+  // Start dismissing CC via _willDismiss while SBCC.isVisible is STILL true (mid-animation!)
+  const logStartIdx = h.logs.length;
+  const pathsBefore = h.stats.setPathCalls;
+  h.triggerSBCCWillDismiss();
+
+  // Synchronously restored BEFORE fireAfterTimers() and BEFORE cc_view_disappear!
+  assert.equal(cMain.__props.hidden, false, "SBStatusBarWindow must restore ring synchronously on _willDismiss");
+  assert.ok(mainBar.stockViews.every((v) => v.__props.hidden === true), "SBStatusBarWindow stock glyphs must be hidden synchronously");
+  assert.equal(cLock.__props.hidden, false, "SBCoverSheetWindow must restore ring synchronously on _willDismiss");
+  assert.ok(ccBar.stockViews.every((v) => v.__props.hidden === false), "CC bar must stay stock on _willDismiss");
+  assert.equal(h.stats.setPathCalls, pathsBefore, "_willDismiss must perform zero synchronous redraws");
+
+  // Verify SBStatusBarWindow (bar=2 because lockBar was bar=1) was restored FIRST in logs before SBCoverSheetWindow (bar=1)
+  const visLogs = h.logs.slice(logStartIdx).filter((l) => l.includes("vis | sb_cc_will_dismiss |"));
+  assert.ok(visLogs.length >= 2, `expected >=2 live vis logs, got ${visLogs.length}`);
+  assert.ok(visLogs[0].includes("bar=2"), `SBStatusBarWindow (bar=2) must be restored before SBCoverSheetWindow (bar=1), got: ${visLogs[0]}`);
+
+  // Firing 1ms global_flush while SBCC.isVisible is STILL true (mid-dismissal) must NOT flip ring back to hidden!
+  h.fireAfterTimers(0.05);
+  assert.equal(cMain.__props.hidden, false, "1ms global_flush during dismissal animation must NOT bounce back to cc=1");
+  assert.ok(mainBar.stockViews.every((v) => v.__props.hidden === true));
+
+  // Pool cap check: after global_flush, detached non-CC pool is capped at 4 without ever writing showRing=0 to dropped bars!
+  const lastAuditBatch = [];
+  for (let i = h.logs.length - 1; i >= 0; i--) {
+    if (h.logs[i].includes("reason=global_flush")) lastAuditBatch.push(h.logs[i]);
+    else if (lastAuditBatch.length > 0) break;
+  }
+  const detachedInAudit = lastAuditBatch.filter((l) => l.includes("win=nil") && l.includes("isCCBar=false"));
+  assert.ok(detachedInAudit.length <= 4, `detached win=nil non-CC pool must be capped at <=4, got ${detachedInAudit.length}`);
+
+  // Verify dropped detached bars were NOT mutated to showRing=0 (no 1.6.3 regression!)
+  // Re-open CC and dismiss via setPresentationState:3 + _beginDismissalAnimated:interactive:
+  h.triggerCCDisappear(true);
+  h.fireAfterTimers();
+  h.triggerCCState(1);
+  assert.equal(cMain.__props.hidden, true);
+  h.triggerCCState(3);
+  assert.equal(cMain.__props.hidden, false, "setPresentationState:3 must restore live Home bar immediately");
+  h.triggerCCBeginDismissal(true, true);
+  assert.equal(cMain.__props.hidden, false, "_beginDismissalAnimated:interactive: must keep live Home bar restored");
+  assert.equal(h.stats.setPathCalls, pathsBefore, "none of the dismissal-start hooks may synchronously redraw");
+  h.triggerCCDisappear(true);
+  h.fireAfterTimers();
+
+  // Also test 6-tick detachment drop does not write showRing=0
+  const tempWin = h.makeViewObj("SBMainSwitcherWindow", { frame: [0, 0, 402, 874] });
+  const tempBar = h.makeStatusBar({ battery: 92, dualSimView: true });
+  tempBar.bar.__props.window = tempWin;
+  h.triggerDataUpdate(tempBar.bar);
+  h.fireAfterTimers();
+  const cTemp = h.getContainer(tempBar.fg);
+  assert.equal(cTemp.__props.hidden, false);
+  tempBar.bar.__props.window = null;
+  h.fireEveryTicks(7);
+  assert.equal(cTemp.__props.hidden, false, "dropping detached bar after 6 ticks must NEVER write showRing=0");
+  assert.ok(tempBar.stockViews.every((v) => v.__props.hidden === true), "stock views of dropped bar must stay hidden");
+});
+
 
 
 

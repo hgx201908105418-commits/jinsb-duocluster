@@ -1,11 +1,11 @@
-// DuoCluster 1.6.4 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.5 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
 //   - All hooks defer heavy work asynchronously via after() with generation guard (stateGen)
-//   - Pre-arms SBStatusBarReusePool bars & 1ms urgent flush so NC/Switcher never flash stock icons
-//   - Keeps non-CC bars active and arms CC compact bar while alpha=0 for 120Hz native CC dismissal crossfade
+//   - Early synchronous CC dismissal restore on _willDismiss / _beginDismissal / state=3 (SBStatusBarWindow first)
+//   - Caps detached win=nil pool records by dropping references only (never writing showRing=0)
 //   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
 //   - Screen-absolute right-ear anchor via UIScreen.mainScreen.bounds.width
 //   - No direct Proxy identity comparison / Map keys (uses isEqual: + DUO_TAG)
@@ -18,7 +18,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.4";
+  const VERSION = "1.6.5";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -38,6 +38,8 @@
   const RIGHT_REGION_RATIO = 0.52;
   const LEFT_REGION_RATIO = 0.45;
   const MAX_WALK_DEPTH = 8;
+  const MAX_DETACHED_NON_CC = 4;
+  const DETACHED_NON_CC_TICKS = 6;
   const CLOCK_TEXT_RE = /^\d{1,2}:\d{2}/;
 
   // Fallback mapping when stock cellular type string isn't visible.
@@ -77,8 +79,10 @@
   let ccMainVC = null;
   let ccActive = false;
   let ccOpening = false;
+  let ccDismissing = false;
   let stateGen = 0;
   let nextBarId = 1;
+  let recordSeq = 0;
   let timerTick = 0;
   let lastKnownState = {
     pct: 100,
@@ -1081,6 +1085,7 @@
   // Invariant: NEVER (nativeHidden && ringHidden) and NEVER (!nativeHidden && !ringHidden)
   // for any bar with a container and cached native glyphs.
   function queryCCActive() {
+    if (ccDismissing) return false;
     const SBCC = safeClass("SBControlCenterController");
     if (SBCC) {
       let sbCC = null;
@@ -1100,7 +1105,7 @@
     if (ccMainVC) {
       if (responds(ccMainVC, "presentationState")) {
         const st = Number(safeCall(ccMainVC, "presentationState"));
-        if (Number.isFinite(st)) return st !== 0;
+        if (Number.isFinite(st)) return st === 1 || st === 2;
       }
       if (responds(ccMainVC, "viewIfLoaded")) {
         const v = safeCall(ccMainVC, "viewIfLoaded");
@@ -1110,10 +1115,6 @@
     return ccActive;
   }
 
-  // Non-CC bars (SBStatusBarWindow, SBCoverSheetWindow, SBMainSwitcherWindow) stay showRing=true continuously
-  // (iOS hides SBStatusBarWindow during CC, so keeping showRing=true eliminates post-dismissal stock flashes).
-  // Inside CCUIStatusBar: expanded bar stays stock, while compact-trailing bar suppresses ring ONLY during
-  // pull-down (ccOpening) and silently arms showRing=true once opened (alpha=0) for 120Hz native dismissal crossfade.
   function computeShowRing(rec) {
     if (!active || !rec || !rec.container) return false;
     if (rec.isCCBar || rec.inCC) return false;
@@ -1121,6 +1122,35 @@
     if (rec.expanded && cfg.ccBehavior === "expand") return false;
     if (ccActive && cfg.ccBehavior === "expand") return false;
     return true;
+  }
+
+  function barWindowPriority(rec) {
+    if (!rec || !rec.bar) return 99;
+    if (rec.isCCBar || rec.inCC) return 50;
+    const win = safeCall(rec.bar, "window");
+    if (!win) return 20;
+    rec.windowless = 0;
+    rec.lastSeenSeq = ++recordSeq;
+    const cn = getClassName(win);
+    if (cn.indexOf("StatusBarWindow") >= 0) return 0; // SBStatusBarWindow / UIStatusBarWindow (bar=1) highest priority
+    if (cn.indexOf("HomeScreenWindow") >= 0) return 1;
+    if (cn.indexOf("CoverSheetWindow") >= 0) return 2;
+    if (cn.indexOf("MainSwitcherWindow") >= 0) return 3;
+    return 4;
+  }
+
+  function getOrderedRecords(liveOnly) {
+    const tagged = [];
+    for (let i = 0; i < barRecords.length; i++) {
+      const rec = barRecords[i];
+      const prio = barWindowPriority(rec);
+      if (liveOnly && prio >= 20) continue;
+      tagged.push({ rec, prio });
+    }
+    tagged.sort((a, b) => (a.prio !== b.prio ? a.prio - b.prio : a.rec.id - b.rec.id));
+    const out = [];
+    for (let i = 0; i < tagged.length; i++) out.push(tagged[i].rec);
+    return out;
   }
 
   function applyVisibility(rec, showRing, reason) {
@@ -1158,11 +1188,13 @@
     }
   }
 
-  function applyVisibilityAll(reason) {
-    for (let i = 0; i < barRecords.length; i++) {
-      const rec = barRecords[i];
+  function applyVisibilityAll(reason, liveOnly) {
+    const ordered = getOrderedRecords(!!liveOnly);
+    for (let i = 0; i < ordered.length; i++) {
+      const rec = ordered[i];
       applyVisibility(rec, computeShowRing(rec), reason);
     }
+    return ordered;
   }
 
   function inspectNativeHidden(rec) {
@@ -1238,13 +1270,73 @@
     } catch (_) {}
   }
 
+  function pruneDetachedRecords(fromTimer) {
+    const kept = [];
+    const detachedNonCC = [];
+    for (let i = 0; i < barRecords.length; i++) {
+      const rec = barRecords[i];
+      const hasWin = !!safeCall(rec.bar, "window");
+      const hasSuper = !!safeCall(rec.bar, "superview");
+      if (rec.isCCBar || rec.inCC) {
+        if (!hasWin && !hasSuper) {
+          if (fromTimer) rec.windowless++;
+          // CC bars are never taken over and iOS recreates them each open; drop detached refs immediately once CC is closed or after 1 tick.
+          if (ccActive && rec.windowless < 1) kept.push(rec);
+        } else {
+          rec.windowless = 0;
+          kept.push(rec);
+        }
+        continue;
+      }
+      if (hasWin) {
+        rec.windowless = 0;
+        rec.lastSeenSeq = ++recordSeq;
+        kept.push(rec);
+        continue;
+      }
+      if (!hasSuper && fromTimer) rec.windowless++;
+      // CRITICAL: NEVER write showRing=0 / restoreBarViews when dropping win=nil non-CC records;
+      // drop the JS reference only so UIKit keeps the ring armed if the bar reattaches later.
+      if (!hasSuper && rec.windowless >= DETACHED_NON_CC_TICKS) {
+        continue;
+      }
+      detachedNonCC.push(rec);
+    }
+    if (detachedNonCC.length > MAX_DETACHED_NON_CC) {
+      detachedNonCC.sort((a, b) => b.lastSeenSeq - a.lastSeenSeq);
+      detachedNonCC.length = MAX_DETACHED_NON_CC;
+    }
+    barRecords = kept.concat(detachedNonCC);
+  }
+
+  // Synchronously restore live (win != nil) Home/Lock/Switcher bars at the instant CC starts dismissing,
+  // with SBStatusBarWindow (bar=1) strictly first, using cached refs only (zero tree walks / zero redraws).
+  function restoreLiveHomeBarsNow(reason) {
+    ccDismissing = true;
+    ccActive = false;
+    ccOpening = false;
+    const g = ++stateGen;
+    const liveRestored = applyVisibilityAll(reason, true);
+    logCCEvent(reason);
+    for (let i = 0; i < liveRestored.length; i++) {
+      logBarAudit(liveRestored[i], reason, false);
+    }
+    scheduleGlobalSync(true);
+    after(1.5, () => {
+      if (!active || g !== stateGen) return;
+      ccDismissing = false;
+      reconcileCCActive("cc_dismiss_timeout_reconcile");
+    });
+  }
+
   function setCCActive(nextCC, hookName) {
     const target = !!nextCC;
     const changed = target !== ccActive;
+    ccDismissing = false;
     ccActive = target;
     ccOpening = false;
     const g = ++stateGen;
-    applyVisibilityAll(hookName);
+    applyVisibilityAll(hookName, false);
     logCCEvent(hookName);
     logAllBarsAudit(hookName, false);
     if (!target) {
@@ -1304,7 +1396,10 @@
 
   function getOrCreateRecord(bar) {
     const existing = findRecordForBar(bar);
-    if (existing) return existing;
+    if (existing) {
+      existing.lastSeenSeq = ++recordSeq;
+      return existing;
+    }
     const rec = {
       id: nextBarId++,
       bar,
@@ -1331,6 +1426,7 @@
       hasContent: false,
       lastShown: null,
       lastAuditSig: "",
+      lastSeenSeq: ++recordSeq,
       windowless: 0,
       inLayout: false,
     };
@@ -1660,43 +1756,23 @@
   function syncAllBars(fromTimer, discoverWindows, forceFullScan, reason) {
     if (discoverWindows || barRecords.length === 0) {
       const discovered = discoverStatusBars();
-      for (let i = 0; i < discovered.length; i++) {
-        syncBar(discovered[i], fromTimer, !!forceFullScan, reason);
+      // Sync live (win != nil) existing records first (SBStatusBarWindow / bar=1 at front), then newly discovered, then detached.
+      const ordered = getOrderedRecords(false);
+      for (let i = 0; i < ordered.length; i++) {
+        syncBar(ordered[i].bar, fromTimer, !!forceFullScan, reason);
       }
-      const existing = barRecords.slice();
-      for (let i = 0; i < existing.length; i++) {
-        if (!containsObj(discovered, existing[i].bar)) {
-          syncBar(existing[i].bar, fromTimer, !!forceFullScan, reason);
+      for (let i = 0; i < discovered.length; i++) {
+        if (!findRecordForBar(discovered[i])) {
+          syncBar(discovered[i], fromTimer, !!forceFullScan, reason);
         }
       }
     } else {
-      const list = barRecords.slice();
-      for (let i = 0; i < list.length; i++) syncBar(list[i].bar, fromTimer, !!forceFullScan, reason);
+      const ordered = getOrderedRecords(false);
+      for (let i = 0; i < ordered.length; i++) syncBar(ordered[i].bar, fromTimer, !!forceFullScan, reason);
     }
 
-    if (fromTimer) {
-      const kept = [];
-      for (let i = 0; i < barRecords.length; i++) {
-        const rec = barRecords[i];
-        const hasWin = !!safeCall(rec.bar, "window");
-        const hasSuper = !!safeCall(rec.bar, "superview");
-        if (rec.isCCBar || rec.inCC) {
-          if (!hasWin && !hasSuper) rec.windowless++;
-          else rec.windowless = 0;
-          // CC bars are never taken over; silently drop detached CC records after 20s so barRecords stays small.
-          if (rec.windowless < 4) kept.push(rec);
-          continue;
-        }
-        if (!hasWin && !hasSuper) rec.windowless++;
-        else rec.windowless = 0;
-        // CRITICAL: NEVER call restoreBarViews(rec, "prune") (showRing=0) on temporarily windowless Home/Lock/Switcher bars!
-        // Only evict from cache map after 5 minutes (60 ticks) of zero window AND zero superview without mutating hidden state.
-        if (rec.windowless >= 60 && barRecords.length > 24) {
-          continue;
-        }
-        kept.push(rec);
-      }
-      barRecords = kept;
+    if (fromTimer || reason === "global_flush") {
+      pruneDetachedRecords(!!fromTimer);
     }
 
     const forceAudit =
@@ -1895,15 +1971,32 @@
   });
 
   // Authoritative Control Center presentation & dismissal hooks (all low-frequency: 1 call per gesture).
+  // presentationState: 0=dismissed, 1=presenting, 2=presented, 3=dismissing.
   const hCCState = installHook("CCUIMainViewController", "setPresentationState:", (self, orig, state) => {
     ccMainVC = self;
     const res = orig();
     if (!active) return res;
     const st = Number(state);
-    const nextCC = Number.isFinite(st) ? st !== 0 : queryCCActive();
-    if (nextCC !== ccActive) {
-      setCCActive(nextCC, "cc_state_" + (Number.isFinite(st) ? st : "x"));
+    if (st === 3) {
+      restoreLiveHomeBarsNow("cc_state_3");
+    } else if (st === 0) {
+      ccDismissing = false;
+      setCCActive(false, "cc_state_0");
+    } else if (st === 1 || st === 2) {
+      ccDismissing = false;
+      if (!ccActive) setCCActive(true, "cc_state_" + st);
+    } else {
+      const nextCC = queryCCActive();
+      if (nextCC !== ccActive) setCCActive(nextCC, "cc_state_x");
     }
+    return res;
+  });
+
+  const hCCBeginDismiss = installHook("CCUIMainViewController", "_beginDismissalAnimated:interactive:", (self, orig) => {
+    ccMainVC = self;
+    const res = orig();
+    if (!active) return res;
+    restoreLiveHomeBarsNow("cc_begin_dismiss");
     return res;
   });
 
@@ -1911,6 +2004,7 @@
     ccMainVC = self;
     const res = orig();
     if (!active) return res;
+    ccDismissing = false;
     setCCActive(false, "cc_end_dismiss");
     return res;
   });
@@ -1919,6 +2013,7 @@
     ccMainVC = self;
     const res = orig();
     if (!active) return res;
+    ccDismissing = false;
     setCCActive(false, "cc_view_disappear");
     return res;
   });
@@ -1926,13 +2021,22 @@
   const hSBCCWill = installHook("SBControlCenterController", "_willPresent", (self, orig) => {
     const res = orig();
     if (!active) return res;
+    ccDismissing = false;
     if (!ccActive) setCCActive(true, "sb_cc_will_present");
+    return res;
+  });
+
+  const hSBCCWillDismiss = installHook("SBControlCenterController", "_willDismiss", (self, orig) => {
+    const res = orig();
+    if (!active) return res;
+    restoreLiveHomeBarsNow("sb_cc_will_dismiss");
     return res;
   });
 
   const hSBCCDid = installHook("SBControlCenterController", "_didDismiss", (self, orig) => {
     const res = orig();
     if (!active) return res;
+    ccDismissing = false;
     setCCActive(false, "sb_cc_did_dismiss");
     return res;
   });
@@ -1942,15 +2046,18 @@
 
   const ccHookTags = [
     hCCState ? "state" : null,
+    hCCBeginDismiss ? "beginDismiss" : null,
     hCCDismiss ? "endDismiss" : null,
     hCCDisappear ? "disappear" : null,
     hSBCCWill ? "sbWill" : null,
+    hSBCCWillDismiss ? "sbWillDismiss" : null,
     hSBCCDid ? "sbDid" : null,
     hMoveWin ? "moveWin" : null,
   ].filter(Boolean);
 
   onPrefs(() => {
     cfg = readPrefs();
+    ccDismissing = false;
     ccActive = queryCCActive();
     ccOpening = false;
     stateGen++;
@@ -1966,6 +2073,7 @@
     active = !!on;
     stateGen++;
     if (!active) {
+      ccDismissing = false;
       ccActive = false;
       ccOpening = false;
       pendingBars = [];
@@ -1977,6 +2085,7 @@
       return;
     }
     cfg = readPrefs();
+    ccDismissing = false;
     ccActive = queryCCActive();
     ccOpening = false;
     for (let i = 0; i < barRecords.length; i++) {
