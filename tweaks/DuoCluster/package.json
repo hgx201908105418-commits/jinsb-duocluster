@@ -1,15 +1,25 @@
 {
   "id": "com.antigravity.duocluster",
   "name": "DuoCluster",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Antigravity",
   "section": "Status Bar",
   "only": "bar",
-  "description": "将 iPhone Duo 的电量/网络/信号三合一状态栏移植到直板 iPhone（适配 iPhone 17 Pro / iOS 27，支持双卡、5G/LTE、充电闪电与亮暗自适应）。",
+  "description": "将 iPhone Duo 的电量/网络/信号三合一状态栏移植到直板 iPhone（适配 iPhone 17 Pro / iOS 27，支持下拉控制中心展开还原原生、Duo 电量环配色、双卡、5G/LTE 与亮暗自适应）。",
   "prefs": [
     {
       "kind": "note",
       "title": "需 jinsb 1.0.11+（推荐 2.x）。修改设置后实时生效，关闭插件或退出 jinsb 会自动恢复原生状态栏。"
+    },
+    {
+      "key": "ccBehavior",
+      "title": "下拉控制中心 / Control Center",
+      "kind": "choice",
+      "default": "展开还原原生 / Expand to Stock",
+      "options": [
+        "展开还原原生 / Expand to Stock",
+        "保持三合一右对齐 / Keep Ring Right"
+      ]
     },
     {
       "key": "showPercent",
@@ -44,8 +54,10 @@
       "key": "colorMode",
       "title": "颜色模式 / Color",
       "kind": "choice",
-      "default": "自适应 / Auto",
+      "default": "Duo 风格 / Duo Style",
       "options": [
+        "Duo 风格 / Duo Style",
+        "Duo 电量变色 / Duo Dynamic",
         "自适应 / Auto",
         "纯白 / White",
         "纯黑 / Black",
@@ -93,7 +105,7 @@
     },
     {
       "kind": "note",
-      "title": "电量环色规：充电=绿色，低电量模式=黄色，≤20%=红色，其余跟随系统亮暗。缩放 100% 约 24–26pt；向右/向上为正方向。"
+      "title": "Duo 风格：正常绿色、低电量模式黄色、≤20%红色，文字图标随亮暗自适应。Duo 电量变色：>50%绿、21–50%橙、≤20%红。控制中心选“展开还原原生”时下拉渐隐放大显示完整双卡状态栏，收起再合并。"
     }
   ]
 }

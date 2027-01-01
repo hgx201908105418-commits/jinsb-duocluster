@@ -277,6 +277,7 @@ function createJinsbHarness(opts = {}) {
       window: initProps.window !== undefined ? initProps.window : null,
       hidden: !!initProps.hidden,
       alpha: initProps.alpha !== undefined ? initProps.alpha : 1,
+      transform: initProps.transform ? initProps.transform.slice() : [1, 0, 0, 1, 0, 0],
       tag: initProps.tag || 0,
       opaque: initProps.opaque !== undefined ? initProps.opaque : true,
       userInteractionEnabled: initProps.userInteractionEnabled !== undefined ? initProps.userInteractionEnabled : true,
@@ -348,6 +349,10 @@ function createJinsbHarness(opts = {}) {
         alpha: () => props.alpha,
         "setAlpha:": (a) => {
           props.alpha = a;
+        },
+        transform: () => props.transform.slice(),
+        "setTransform:": (tr) => {
+          props.transform = tr.slice();
         },
         tag: () => props.tag,
         "setTag:": (t) => {
@@ -455,6 +460,9 @@ function createJinsbHarness(opts = {}) {
     STUIStatusBarStringView: makeObj("STUIStatusBarStringViewClass", {}),
     CSTeachableMomentsContainerView: makeObj("CSTeachableMomentsContainerViewClass", {}),
     CSControlCenterGrabberView: makeObj("CSControlCenterGrabberViewClass", {}),
+    CCUIMainViewController: makeObj("CCUIMainViewControllerClass", {}),
+    CCUIOverlayStatusBarPresentationProvider: makeObj("CCUIOverlayStatusBarPresentationProviderClass", {}),
+    CCUIOverlaySlideUpPresentationProvider: makeObj("CCUIOverlaySlideUpPresentationProviderClass", {}),
   };
 
   function makeClassObj(name) {
@@ -697,6 +705,33 @@ function createJinsbHarness(opts = {}) {
     fn(wrap(stringView), () => {}, wrap(attrs));
   }
 
+  const ccVC = makeObj("CCUIMainViewController", {});
+  const ccProviders = {
+    CCUIOverlayStatusBarPresentationProvider: makeObj("CCUIOverlayStatusBarPresentationProvider", {}),
+    CCUIOverlaySlideUpPresentationProvider: makeObj("CCUIOverlaySlideUpPresentationProvider", {}),
+  };
+
+  function triggerCCBegin(interactive = true) {
+    const fn = hooks.get("CCUIMainViewController|_beginPresentationAnimated:interactive:");
+    assert.ok(fn, "CC begin presentation hook must be installed");
+    fn(wrap(ccVC), () => {}, true, interactive);
+  }
+
+  function triggerCCProgress(progress, provider = "CCUIOverlayStatusBarPresentationProvider") {
+    const fn = hooks.get(provider + "|_addBackgroundViewWeightingAnimationToBatch:transitionState:");
+    assert.ok(fn, `${provider} weighting hook must be installed`);
+    const st = makeObj("CCUIOverlayTransitionState", {
+      clampedPresentationProgress: () => progress,
+    });
+    fn(wrap(ccProviders[provider] || makeObj(provider, {})), () => {}, null, wrap(st));
+  }
+
+  function triggerCCEnd() {
+    const fn = hooks.get("CCUIMainViewController|_endPresentationWithUUID:");
+    assert.ok(fn, "CC end presentation hook must be installed");
+    fn(wrap(ccVC), () => {});
+  }
+
   function fireEveryTicks(count = 1) {
     for (let i = 0; i < count; i++) {
       for (const t of timers) {
@@ -757,6 +792,9 @@ function createJinsbHarness(opts = {}) {
     triggerLayout,
     triggerFgColor,
     triggerStyleAttrs,
+    triggerCCBegin,
+    triggerCCProgress,
+    triggerCCEnd,
     fireEveryTicks,
     fireAfterTimers,
     setPrefs,
@@ -808,6 +846,7 @@ test("1. Startup scan renders DuoCluster on iPhone 17 Pro, hides stock glyphs, r
   const LB = h.getLabels(c);
   assert.equal(L.track.__props.hidden, false);
   assert.equal(L.progress.__props.hidden, false);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#34c759");
   assert.equal(LB.pct.__props.hidden, false);
   assert.equal(LB.pct.__props.text, "85");
   assert.equal(L.bolt.__props.hidden, true);
@@ -1024,3 +1063,172 @@ test("9. Orphan DUO_TAG container is cleaned up and inactive duplicate bar stays
   assert.ok(ccContainer);
   assert.equal(ccContainer.__props.hidden, true, "inactive status bar must keep DuoCluster hidden");
 });
+
+test("10. Control Center expand mode restores native CC bar and syncs fade+scale animation", () => {
+  const h = createJinsbHarness();
+  const compactBar = h.makeStatusBar({ battery: 55, wifi: 3, cellularBars: 3 });
+
+  const ccBar = h.makeStatusBar({ battery: 55, wifi: 3, cellularBars: 3, dualSimView: true, includeStockGlyphs: false });
+  const ccHost = h.makeViewObj("CCUIContentModuleContainerView", { frame: [0, 0, 402, 874] });
+  ccHost.__methods["addSubview:"](ccBar.bar);
+  const leftSim = h.makeViewObj("STUIStatusBarDualCellularSignalView", { frame: [24, 21, 20, 14] });
+  const rightWifi = h.makeViewObj("STUIStatusBarWifiSignalView", { frame: [324, 21, 16, 13] });
+  const rightBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [344, 21, 27, 13] });
+  ccBar.fg.__methods["addSubview:"](leftSim);
+  ccBar.fg.__methods["addSubview:"](rightWifi);
+  ccBar.fg.__methods["addSubview:"](rightBatt);
+
+  h.state.bars.push(compactBar.bar, ccBar.bar);
+  h.start();
+
+  assert.equal(h.errors.length, 0);
+  assert.ok(h.logs.some((l) => l.includes("cc")), "startup log should report CC hooks installed");
+
+  // Expanded CC bar leaves native glyphs visible and hides DuoCluster container
+  assert.equal(leftSim.__props.hidden, false);
+  assert.equal(rightWifi.__props.hidden, false);
+  assert.equal(rightBatt.__props.hidden, false);
+  const ccContainer = h.getContainer(ccBar.fg);
+  assert.ok(!ccContainer || ccContainer.__props.hidden === true, "CC bar must not display DuoCluster in expand mode");
+
+  const c = h.getContainer(compactBar.fg);
+  assert.ok(c);
+  assert.equal(c.__props.alpha, 1);
+  assert.deepEqual(c.__props.transform, [1, 0, 0, 1, 0, 0]);
+
+  // Interactive pull-down sequence
+  h.triggerCCBegin(true);
+  assert.equal(c.__props.alpha, 1);
+  assert.deepEqual(c.__props.transform, [1, 0, 0, 1, 0, 0]);
+
+  h.triggerCCProgress(0);
+  assert.equal(c.__props.alpha, 1);
+  assert.deepEqual(c.__props.transform, [1, 0, 0, 1, 0, 0]);
+
+  h.triggerCCProgress(0.25);
+  assert.ok(Math.abs(c.__props.alpha - 0.4) < 0.005, `expected alpha ~0.4, got ${c.__props.alpha}`);
+  assert.ok(Math.abs(c.__props.transform[0] - 1.096) < 0.005, `expected scale ~1.096, got ${c.__props.transform[0]}`);
+  assert.ok(Math.abs(c.__props.transform[3] - 1.096) < 0.005);
+
+  h.triggerCCProgress(0.5);
+  assert.equal(c.__props.alpha, 0);
+  assert.equal(c.__props.transform[0], 1.16);
+  assert.equal(c.__props.transform[3], 1.16);
+
+  h.triggerCCProgress(1.0);
+  assert.equal(c.__props.alpha, 0);
+  assert.equal(c.__props.transform[0], 1.16);
+
+  // Close CC restores compact cluster cleanly
+  h.triggerCCEnd();
+  assert.equal(c.__props.alpha, 1);
+  assert.deepEqual([...c.__props.transform], [1, 0, 0, 1, 0, 0]);
+
+  // Non-interactive begin jumps to expanded state and SlideUp provider works when interactive
+  h.triggerCCBegin(false);
+  assert.equal(c.__props.alpha, 0);
+  assert.equal(c.__props.transform[0], 1.16);
+  h.triggerCCEnd();
+  assert.equal(c.__props.alpha, 1);
+  assert.deepEqual([...c.__props.transform], [1, 0, 0, 1, 0, 0]);
+
+  h.triggerCCBegin(true);
+  h.triggerCCProgress(0.25, "CCUIOverlaySlideUpPresentationProvider");
+  assert.ok(Math.abs(c.__props.alpha - 0.4) < 0.005);
+  h.triggerCCEnd();
+  assert.equal(c.__props.alpha, 1);
+});
+
+test("11. Control Center keep-right mode preserves left dual-SIM glyphs and keeps ring on right", () => {
+  const h = createJinsbHarness();
+  const sb = h.makeStatusBar({ battery: 55, wifi: 3, cellularBars: 3, dualSimView: true, includeStockGlyphs: false });
+  const leftSim = h.makeViewObj("STUIStatusBarDualCellularSignalView", { frame: [24, 21, 20, 14] });
+  const carrierLbl = h.makeViewObj("STUIStatusBarStringView", {
+    frame: [48, 19, 48, 15],
+    text: "中国电信",
+    textColor: h.makeColorObj(1, 1, 1, 1),
+  });
+  const rightWifi = h.makeViewObj("STUIStatusBarWifiSignalView", { frame: [324, 21, 16, 13] });
+  const rightBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [344, 21, 27, 13] });
+  sb.fg.__methods["addSubview:"](leftSim);
+  sb.fg.__methods["addSubview:"](carrierLbl);
+  sb.fg.__methods["addSubview:"](rightWifi);
+  sb.fg.__methods["addSubview:"](rightBatt);
+
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  // Initially in default expand mode, detected via leftSignal + battRect => native bar stays visible
+  assert.equal(leftSim.__props.hidden, false);
+  assert.equal(rightWifi.__props.hidden, false);
+  assert.equal(rightBatt.__props.hidden, false);
+
+  // Switch to keep-right mode
+  h.setPrefs({ ccBehavior: "保持三合一右对齐 / Keep Ring Right" });
+  assert.equal(h.errors.length, 0);
+  assert.equal(leftSim.__props.hidden, false, "left-side dual-SIM glyph must stay visible");
+  assert.equal(carrierLbl.__props.hidden, false, "left-side carrier label must stay visible");
+  assert.equal(rightWifi.__props.hidden, true);
+  assert.equal(rightBatt.__props.hidden, true);
+
+  const c = h.getContainer(sb.fg);
+  assert.ok(c);
+  assert.equal(c.__props.hidden, false);
+  assert.equal(c.__props.alpha, 1);
+  assert.deepEqual([...c.__props.transform], [1, 0, 0, 1, 0, 0]);
+  const [fx, , fw] = c.__props.frame;
+  const cx = fx + fw / 2;
+  assert.ok(cx > 300, `ring must stay on right side, got cx=${cx}`);
+  assert.ok(Math.abs(cx - 347.5) <= 1.0, `expected cx near 347.5, got ${cx}`);
+});
+
+test("12. Color modes support Duo Style, Duo Dynamic, and Auto adaptive coloring", () => {
+  const h = createJinsbHarness();
+  const white = h.makeColorObj(1, 1, 1, 1);
+  const black = h.makeColorObj(0, 0, 0, 1);
+  const sb = h.makeStatusBar({ dualSimView: true, battery: 55, charging: false, lowPower: false, fgColor: white });
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  const c = h.getContainer(sb.fg);
+  const L = h.getLayers(c);
+
+  // Duo 风格 / Duo Style (default)
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#34c759");
+  sb.dataState.lowPower = true;
+  h.fireEveryTicks(1);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#ffcc00");
+  sb.dataState.lowPower = false;
+  sb.dataState.battery = 18;
+  h.fireEveryTicks(1);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#ff3b30");
+
+  // Duo 电量变色 / Duo Dynamic
+  h.setPrefs({ colorMode: "Duo 电量变色 / Duo Dynamic" });
+  sb.dataState.battery = 75;
+  h.fireEveryTicks(1);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#34c759");
+
+  sb.dataState.battery = 40;
+  h.fireEveryTicks(1);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#ff9f0a");
+
+  sb.dataState.battery = 18;
+  h.fireEveryTicks(1);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#ff3b30");
+
+  sb.dataState.battery = 40;
+  sb.dataState.charging = true;
+  h.fireEveryTicks(1);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#34c759");
+
+  // 自适应 / Auto
+  sb.dataState.charging = false;
+  sb.dataState.battery = 55;
+  h.setPrefs({ colorMode: "自适应 / Auto" });
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#ffffff");
+
+  h.triggerFgColor(sb.bar, black);
+  assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#000000");
+});
+

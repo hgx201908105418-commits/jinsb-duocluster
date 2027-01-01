@@ -1,4 +1,4 @@
-// DuoCluster 1.0.0 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.1.0 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
@@ -12,7 +12,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.0";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -28,6 +28,7 @@
   const ARC_END = 388.5;
   const ARC_SWEEP = 237.0;
   const RIGHT_REGION_RATIO = 0.52;
+  const LEFT_REGION_RATIO = 0.45;
   const MAX_WALK_DEPTH = 8;
 
   // Fallback mapping when stock cellular type string isn't visible.
@@ -63,6 +64,9 @@
   let colorSeq = 0;
   let lastStyleAt = 0;
   let styleTrailingPending = false;
+  let ccPresenting = false;
+  let ccProgress = 0;
+  let ccGen = 0;
   let lastKnownState = {
     pct: 100,
     charging: false,
@@ -208,14 +212,22 @@
     if (simRaw.indexOf("Secondary") >= 0 || simRaw.indexOf("副卡") >= 0) simMode = "secondary";
     else if (simRaw.indexOf("Strongest") >= 0 || simRaw.indexOf("较强") >= 0) simMode = "strongest";
 
+    const ccRaw = String(pref("ccBehavior") || "");
+    let ccBehavior = "expand";
+    if (ccRaw.indexOf("Keep") >= 0 || ccRaw.indexOf("保持") >= 0) ccBehavior = "keep";
+
     const colorRaw = String(pref("colorMode") || "");
-    let colorMode = "auto";
-    if (colorRaw.indexOf("White") >= 0 || colorRaw.indexOf("纯白") >= 0) colorMode = "white";
+    let colorMode = "duo";
+    if (colorRaw.indexOf("Duo Dynamic") >= 0 || colorRaw.indexOf("电量变色") >= 0) colorMode = "duo_dynamic";
+    else if (colorRaw.indexOf("Duo Style") >= 0 || colorRaw.indexOf("Duo 风格") >= 0) colorMode = "duo";
+    else if (colorRaw.indexOf("Auto") >= 0 || colorRaw.indexOf("自适应") >= 0) colorMode = "auto";
+    else if (colorRaw.indexOf("White") >= 0 || colorRaw.indexOf("纯白") >= 0) colorMode = "white";
     else if (colorRaw.indexOf("Black") >= 0 || colorRaw.indexOf("纯黑") >= 0) colorMode = "black";
     else if (colorRaw.indexOf("Custom") >= 0 || colorRaw.indexOf("自定义") >= 0) colorMode = "custom";
 
     const customHex = String(pref("customColor") || "FFFFFF");
     return {
+      ccBehavior,
       showPercent: parseBool("showPercent", true),
       showBolt: parseBool("showBolt", true),
       showCellType: parseBool("showCellType", true),
@@ -317,10 +329,20 @@
     return sigColor || rightLblColor || latestStyle || barFg || anyLblColor || makeWhite(1, 1);
   }
 
+  function isAdaptiveColorMode() {
+    return cfg.colorMode === "auto" || cfg.colorMode === "duo" || cfg.colorMode === "duo_dynamic";
+  }
+
   function resolveBatteryColor(state, activeColor) {
     if (state.charging) return makeColor(52 / 255, 199 / 255, 89 / 255, 1.0);
     if (state.lowPower) return makeColor(255 / 255, 204 / 255, 0 / 255, 1.0);
     if (state.pct <= 20) return makeColor(255 / 255, 59 / 255, 48 / 255, 1.0);
+    if (cfg.colorMode === "duo") return makeColor(52 / 255, 199 / 255, 89 / 255, 1.0);
+    if (cfg.colorMode === "duo_dynamic") {
+      return state.pct > 50
+        ? makeColor(52 / 255, 199 / 255, 89 / 255, 1.0)
+        : makeColor(255 / 255, 159 / 255, 10 / 255, 1.0);
+    }
     return activeColor;
   }
 
@@ -639,6 +661,7 @@
       state.airplane ? 1 : 0,
       cellText,
       tKey,
+      cfg.colorMode,
       cfg.showPercent ? 1 : 0,
       showBoltNow ? 1 : 0,
       cfg.showCellType ? 1 : 0,
@@ -856,10 +879,77 @@
     return null;
   }
 
-  function walkHost(view, host, rec, rightEdgeX, ctx, depth) {
+  function isControlCenterBar(bar, ctx) {
+    if (ctx && ctx.hasLeftSignal && ctx.battRect) return true;
+    let cur = bar;
+    for (let i = 0; i < 10 && cur; i++) {
+      const cn = getClassName(cur);
+      if (cn.indexOf("CCUI") === 0 || cn.indexOf("ControlCenter") >= 0) return true;
+      cur = safeCall(cur, "superview");
+    }
+    const win = safeCall(bar, "window");
+    if (win) {
+      const wn = getClassName(win);
+      if (wn.indexOf("CCUI") === 0 || wn.indexOf("ControlCenter") >= 0) return true;
+    }
+    return false;
+  }
+
+  function resetCCVisual(rec) {
+    if (!rec || !rec.container) return;
+    if (rec.lastCCKey === "1,1") return;
+    rec.lastCCKey = "1,1";
+    const CATransaction = safeClass("CATransaction");
+    if (CATransaction) {
+      safeCall(CATransaction, "begin");
+      safeCall(CATransaction, "setDisableActions:", true);
+    }
+    try {
+      safeCall(rec.container, "setAlpha:", 1.0);
+      safeCall(rec.container, "setTransform:", [1, 0, 0, 1, 0, 0]);
+    } finally {
+      if (CATransaction) safeCall(CATransaction, "commit");
+    }
+  }
+
+  function applyCCVisual(rec) {
+    if (!rec || !rec.container) return;
+    if (!active || cfg.ccBehavior !== "expand" || rec.isCCBar) {
+      resetCCVisual(rec);
+      return;
+    }
+    const p = ccPresenting ? ccProgress : 0;
+    const t = clamp(p * 2.4, 0.0, 1.0);
+    const alpha = Math.round((1.0 - t) * 1000) / 1000;
+    const sc = Math.round((1.0 + t * 0.16) * 1000) / 1000;
+    const key = alpha + "," + sc;
+    if (rec.lastCCKey === key) return;
+    rec.lastCCKey = key;
+
+    const CATransaction = safeClass("CATransaction");
+    if (CATransaction) {
+      safeCall(CATransaction, "begin");
+      safeCall(CATransaction, "setDisableActions:", true);
+    }
+    try {
+      safeCall(rec.container, "setAlpha:", alpha);
+      safeCall(rec.container, "setTransform:", [sc, 0, 0, sc, 0, 0]);
+    } finally {
+      if (CATransaction) safeCall(CATransaction, "commit");
+    }
+  }
+
+  function applyCCVisualAll() {
+    for (let i = 0; i < barRecords.length; i++) {
+      applyCCVisual(barRecords[i]);
+    }
+  }
+
+  function walkHost(view, host, rec, hostW, rightEdgeX, ctx, depth) {
     if (!view || depth > MAX_WALK_DEPTH) return;
     const subs = safeCall(view, "subviews");
     if (!subs || !subs.length) return;
+    const leftEdgeX = hostW * LEFT_REGION_RATIO;
 
     for (let i = 0; i < subs.length; i++) {
       const sub = subs[i];
@@ -873,7 +963,15 @@
         const conv = safeCall(view, "convertRect:toView:", frame, host);
         r = conv && conv.length === 4 ? conv : frame;
       }
-      const rightRegion = !!(r && r[0] + r[2] / 2.0 > rightEdgeX);
+      const midX = r ? r[0] + r[2] / 2.0 : -1;
+      const rightRegion = !!(r && midX > rightEdgeX);
+      const leftRegion = !!(r && midX >= 0 && midX < leftEdgeX);
+
+      if (leftRegion && isKnownGlyphClass(cn) && (cn.indexOf("Cellular") >= 0 || cn.indexOf("Signal") >= 0)) {
+        const isHid = !!safeCall(sub, "isHidden");
+        const alpha = Number(safeCall(sub, "alpha"));
+        if (!isHid && (!Number.isFinite(alpha) || alpha > 0.02)) ctx.hasLeftSignal = true;
+      }
 
       if (cn.indexOf("SignalView") >= 0) {
         const sc = readSignalColor(sub, cn);
@@ -898,7 +996,8 @@
       const childSubs = safeCall(sub, "subviews");
       const isLeaf = !childSubs || childSubs.length === 0;
       const known = isKnownGlyphClass(cn);
-      const match = known || (isLeaf && rightRegion && hasStatusPrefix(cn) && r && r[2] > 1.0);
+      // Strictly right-half only: prevents left-side Control Center dual-SIM rows from being hidden or pulling cluster center left.
+      const match = rightRegion && (known || (isLeaf && hasStatusPrefix(cn) && r && r[2] > 1.0));
 
       if (match) {
         const mine = containsObj(rec.hiddenViews, sub);
@@ -923,7 +1022,7 @@
         }
       }
 
-      if (!isLeaf) walkHost(sub, host, rec, rightEdgeX, ctx, depth + 1);
+      if (!isLeaf) walkHost(sub, host, rec, hostW, rightEdgeX, ctx, depth + 1);
     }
   }
 
@@ -933,7 +1032,10 @@
       safeCall(rec.hiddenViews[i], "setHidden:", false);
     }
     rec.hiddenViews = [];
-    if (rec.container) safeCall(rec.container, "setHidden:", true);
+    if (rec.container) {
+      resetCCVisual(rec);
+      safeCall(rec.container, "setHidden:", true);
+    }
   }
 
   function getOrCreateRecord(bar) {
@@ -949,8 +1051,10 @@
       hiddenViews: [],
       lastRenderKey: "",
       lastFrameKey: "",
+      lastCCKey: "1,1",
       styleColor: null,
       styleSeq: 0,
+      isCCBar: false,
       windowless: 0,
       inLayout: false,
     };
@@ -971,6 +1075,13 @@
         return;
       }
 
+      const ancestorCC = isControlCenterBar(bar, null);
+      if (ancestorCC) rec.isCCBar = true;
+      if (rec.isCCBar && cfg.ccBehavior === "expand") {
+        restoreBarViews(rec);
+        return;
+      }
+
       if (!rec.container || !equalObj(rec.host, host)) {
         if (rec.container) restoreBarViews(rec);
         const w = createWidget(host);
@@ -980,6 +1091,7 @@
         rec.labels = w.labels;
         rec.lastRenderKey = "";
         rec.lastFrameKey = "";
+        rec.lastCCKey = "1,1";
       } else if (!equalObj(safeCall(rec.container, "superview"), host)) {
         safeCall(host, "addSubview:", rec.container);
       }
@@ -991,6 +1103,7 @@
 
       const ctx = {
         anyVisible: false,
+        hasLeftSignal: false,
         cluster: null,
         battRect: null,
         sigColor: null,
@@ -998,7 +1111,15 @@
         anyLblColor: null,
         stockCellText: "",
       };
-      walkHost(host, host, rec, rightEdgeX, ctx, 0);
+      walkHost(host, host, rec, hostW, rightEdgeX, ctx, 0);
+
+      if (isControlCenterBar(bar, ctx)) {
+        rec.isCCBar = true;
+        if (cfg.ccBehavior === "expand") {
+          restoreBarViews(rec);
+          return;
+        }
+      }
 
       const hasWindow = !!safeCall(bar, "window");
       const show = active && ctx.anyVisible && hasWindow;
@@ -1034,6 +1155,7 @@
       }
 
       renderWidget(rec, state, tint, sz);
+      applyCCVisual(rec);
     } catch (e) {
       logOnce("syncErr", "syncBar failed: " + String(e).slice(0, 180));
     } finally {
@@ -1118,7 +1240,7 @@
 
   const hFg = installHook("STUIStatusBar", "setForegroundColor:", (self, orig, color) => {
     orig();
-    if (!active || cfg.colorMode !== "auto" || !color) return;
+    if (!active || !isAdaptiveColorMode() || !color) return;
     const rec = getOrCreateRecord(self);
     rec.styleColor = color;
     rec.styleSeq = ++colorSeq;
@@ -1127,7 +1249,7 @@
 
   const hStyle = installHook("STUIStatusBarStringView", "applyStyleAttributes:", (self, orig, attributes) => {
     orig();
-    if (!active || cfg.colorMode !== "auto") return;
+    if (!active || !isAdaptiveColorMode()) return;
     if (attributes && responds(attributes, "valueForKey:")) {
       const tc = safeCall(attributes, "valueForKey:", "textColor");
       if (tc) {
@@ -1146,24 +1268,77 @@
     after(0.22, () => {
       styleTrailingPending = false;
       lastStyleAt = Date.now();
-      if (!active || cfg.colorMode !== "auto") return;
+      if (!active || !isAdaptiveColorMode()) return;
       for (let i = 0; i < barRecords.length; i++) syncBar(barRecords[i].bar, false);
     });
   });
+
+  // Control Center expand/merge transition hooks (verified on iOS 27 via BlurTune).
+  const ccController = "CCUIMainViewController";
+  const hCCBegin = installHook(ccController, "_beginPresentationAnimated:interactive:", (self, orig, animated, interactive) => {
+    ccPresenting = true;
+    ccGen++;
+    if (interactive === false || interactive === 0) ccProgress = 1.0;
+    else ccProgress = 0.0;
+    if (active && cfg.ccBehavior === "expand") applyCCVisualAll();
+    return orig();
+  });
+
+  const hCCEnd = installHook(ccController, "_endPresentationWithUUID:", (self, orig) => {
+    const res = orig();
+    ccPresenting = false;
+    ccProgress = 0.0;
+    const g = ++ccGen;
+    applyCCVisualAll();
+    after(0.25, () => {
+      if (g === ccGen) applyCCVisualAll();
+    });
+    return res;
+  });
+
+  function onCCTransition(self, orig, batch, state) {
+    const res = orig();
+    if (!active || cfg.ccBehavior !== "expand" || !ccPresenting) return res;
+    if (state && typeof state !== "number" && responds(state, "clampedPresentationProgress")) {
+      const p = Number(safeCall(state, "clampedPresentationProgress"));
+      if (Number.isFinite(p)) {
+        ccProgress = clamp(p, 0.0, 1.0);
+        applyCCVisualAll();
+      }
+    }
+    return res;
+  }
+
+  const hCCStatus = installHook(
+    "CCUIOverlayStatusBarPresentationProvider",
+    "_addBackgroundViewWeightingAnimationToBatch:transitionState:",
+    onCCTransition
+  );
+  const hCCSlide = installHook(
+    "CCUIOverlaySlideUpPresentationProvider",
+    "_addBackgroundViewWeightingAnimationToBatch:transitionState:",
+    onCCTransition
+  );
+  const hasCCHooks = hCCBegin || hCCEnd || hCCStatus || hCCSlide;
 
   onPrefs(() => {
     cfg = readPrefs();
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
+      barRecords[i].lastCCKey = "";
     }
     syncAllBars(false);
+    applyCCVisualAll();
     syncLSGrabber(active && cfg.hideLSGrabber);
   });
 
   onSwitch((on) => {
     active = !!on;
     if (!active) {
+      ccPresenting = false;
+      ccProgress = 0.0;
+      ccGen++;
       for (let i = 0; i < barRecords.length; i++) restoreBarViews(barRecords[i]);
       restoreGrabbers();
       return;
@@ -1172,8 +1347,10 @@
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
+      barRecords[i].lastCCKey = "";
     }
     syncAllBars(false);
+    applyCCVisualAll();
     syncLSGrabber(cfg.hideLSGrabber);
   });
 
@@ -1194,6 +1371,6 @@
       " ios=" +
       (dev.system || "?") +
       " hooks=" +
-      [hLayout ? "layout" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-"].join(",")
+      [hLayout ? "layout" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-", hasCCHooks ? "cc" : "-"].join(",")
   );
 })();
