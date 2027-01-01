@@ -1,10 +1,10 @@
-// DuoCluster 1.6.8 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.9 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
-//   - Zero CC global-toggle IPC storm: non-CC bars stay showRing=1 continuously while
-//     SBControlCenterWindow internal bars (isCCBar=true) are skipped natively (cc_bar_skip)
+//   - Zero CC global-toggle IPC storm: non-CC bars AND CC compact bar (C) stay showRing=1 with
+//     the same screen-absolute anchor, while ONLY CC expanded bar (E) is skipped natively
 //   - Multi-scene window discovery (connectedScenes + allWindowsIncludingInternalWindows) & CC->Home reuse reset
 //   - Caps detached win=nil pool records by dropping references only (never writing showRing=0)
 //   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
@@ -19,7 +19,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.8";
+  const VERSION = "1.6.9";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -1081,20 +1081,20 @@
   // Invariant: NEVER (nativeHidden && ringHidden) and NEVER (!nativeHidden && !ringHidden)
   // for any bar with a container and cached native glyphs.
   // Architecture:
-  //   - Non-CC bars (SBStatusBarWindow / Home / Lock / Switcher) stay showRing=1 continuously across CC open/close.
-  //   - CC internal bars (SBControlCenterWindow / CCUIStatusBar, isCCBar=true) are permanently skipped (cc_bar_skip),
-  //     letting iOS's native 120Hz CC fade reveal the already-armed ring underneath with zero CC toggle IPC storm.
+  //   - Non-CC bars (SBStatusBarWindow / Home / Lock / Switcher) AND CC compact bar (C) stay showRing=1
+  //     with the exact same screen-absolute anchor, so pull-down and dismissal never flash native icons.
+  //   - ONLY CC expanded bar (E) (rec.expanded === true) is skipped natively in expand mode,
+  //     letting iOS's native 120Hz CC transition morph cleanly between (C) ring and (E) native dual-SIM.
   function computeShowRing(rec) {
     if (!active || !rec || !rec.container) return false;
-    if (rec.isCCBar || rec.inCC) return false;
-    if (!rec.hasContent) return false;
     if (rec.expanded && cfg.ccBehavior === "expand") return false;
+    if (!rec.hasContent) return false;
     return true;
   }
 
   function barWindowPriority(rec) {
     if (!rec || !rec.bar) return 99;
-    if (rec.isCCBar || rec.inCC) return 50;
+    if (rec.expanded) return 50;
     const win = safeCall(rec.bar, "window");
     if (!win) return 20;
     rec.windowless = 0;
@@ -1104,6 +1104,7 @@
     if (cn.indexOf("HomeScreenWindow") >= 0) return 1;
     if (cn.indexOf("CoverSheetWindow") >= 0) return 2;
     if (cn.indexOf("MainSwitcherWindow") >= 0) return 3;
+    if (isCCClassName(cn)) return 5;
     return 4;
   }
 
@@ -1123,8 +1124,8 @@
 
   function applyVisibility(rec, showRing, reason) {
     if (!rec) return;
-    // Hard guard: NEVER take over Control Center's internal status bars (isCCBar === true).
-    const wantRing = rec.isCCBar || rec.inCC ? false : !!showRing;
+    // Hard guard: NEVER take over Control Center's expanded status bar (isCCBar=true(E)) in expand mode.
+    const wantRing = rec.expanded && cfg.ccBehavior === "expand" ? false : !!showRing;
     if (rec.container) {
       const wantContainerHidden = !wantRing;
       if (!!safeCall(rec.container, "isHidden") !== wantContainerHidden) {
@@ -1367,6 +1368,7 @@
       if (liveWin) {
         const liveWinCn = getClassName(liveWin);
         if (isCCClassName(liveWinCn)) {
+          if (!rec.inCC) rec.classified = false;
           rec.inCC = true;
           rec.isCCBar = true;
         } else if (rec.isCCBar || rec.inCC) {
@@ -1390,20 +1392,15 @@
         rec.classified = role.definitive || role.settled;
       }
 
-      // Hard rule: NEVER take over Control Center's internal status bars (isCCBar === true).
-      if (rec.isCCBar || rec.inCC) {
-        rec.isCCBar = true;
-        restoreBarViews(rec, "cc_bar_skip");
+      // Only skip Control Center's EXPANDED status bar (isCCBar=true(E)) in expand mode.
+      // Control Center's COMPACT status bar (isCCBar=true(C)) is taken over with DuoCluster ring
+      // using the same screen-absolute anchor for seamless 120Hz pull-down / dismissal transitions.
+      if (rec.expanded && cfg.ccBehavior === "expand") {
+        restoreBarViews(rec, "cc_expanded_bar");
         if (rec.container) {
           safeCall(rec.container, "removeFromSuperview");
           rec.container = null;
         }
-        logBarAudit(rec, reason || "cc_bar_skip", false);
-        return;
-      }
-
-      if (rec.expanded && cfg.ccBehavior === "expand") {
-        restoreBarViews(rec, "cc_expanded_bar");
         logBarAudit(rec, reason || "cc_expanded_bar", false);
         return;
       }

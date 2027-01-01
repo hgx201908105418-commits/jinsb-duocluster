@@ -1265,8 +1265,8 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
   assert.equal(h.hooks.has("SBControlCenterController|_willPresent"), false, "no CC global-toggle hook storm");
   assert.equal(h.hooks.has("CCUIMainViewController|setPresentationState:"), false, "no CC presentationState toggle storm");
 
-  // 1) mainBar (non-CC) stays armed (showRing=1) continuously so closing CC never flashes or gets stuck on native icons;
-  // CC internal bars (isCCBar=true) NEVER get showRing=1 and show clean native dual-SIM + battery.
+  // 1) mainBar (non-CC) AND compactTrailingBar (isCCBar=true(C)) BOTH get showRing=1 with matching screen-absolute X anchor;
+  // ONLY expandedBar (isCCBar=true(E)) stays 100% native!
   const mainContainer = h.getContainer(mainBar.fg);
   assert.equal(mainContainer.__props.hidden, false);
   assert.ok(mainBar.stockViews.every((v) => v.__props.hidden === true));
@@ -1278,13 +1278,17 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
   assert.ok(mainBar.stockViews.every((v) => v.__props.hidden === true), "invariant: non-CC native glyphs stay hidden while ring is armed");
 
   const compactContainer = h.getContainer(compactTrailingBar.fg);
-  assert.ok(!compactContainer || compactContainer.__props.hidden === true, "isCCBar=true(C) must NEVER show ring");
-  assert.equal(cSim.__props.hidden, false);
-  assert.equal(cWifi.__props.hidden, false);
-  assert.equal(cBatt.__props.hidden, false);
+  assert.ok(compactContainer && compactContainer.__props.hidden === false, "isCCBar=true(C) compact bar MUST show DuoCluster ring");
+  assert.equal(cSim.__props.hidden, true, "isCCBar=true(C) stock signal hidden");
+  assert.equal(cWifi.__props.hidden, true, "isCCBar=true(C) stock wifi hidden");
+  assert.equal(cBatt.__props.hidden, true, "isCCBar=true(C) stock battery hidden");
+
+  const mainScreenCX = mainContainer.__props.frame[0] + mainContainer.__props.frame[2] / 2;
+  const compactScreenCX = 83 + compactContainer.__props.frame[0] + compactContainer.__props.frame[2] / 2;
+  assert.equal(compactScreenCX, mainScreenCX, `CC(C) screen CX (${compactScreenCX}) must match Home CX (${mainScreenCX})`);
 
   const expandedContainer = h.getContainer(expandedBar.fg);
-  assert.ok(!expandedContainer || expandedContainer.__props.hidden === true, "isCCBar=true(E) must NEVER show ring");
+  assert.ok(!expandedContainer || expandedContainer.__props.hidden === true, "isCCBar=true(E) expanded bar must NEVER show ring");
   assert.equal(leftSim.__props.hidden, false);
   assert.equal(carrier.__props.hidden, false);
   assert.equal(rightWifi.__props.hidden, false);
@@ -1641,10 +1645,15 @@ test("18. Never prunes win=nil Home/Lock/Switcher bars to showRing=0, blocks isC
   trailingRegion.__methods["addSubview:"](extra5);
 
   const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
+  const ccExpandedBar = h.makeStatusBar({ battery: 86, dualSimView: true });
+  ccExpandedBar.bar.__props.window = ccWin;
+  ccExpandedBar.bar.__methods.mode = () => 1;
+
   const ccCompactBar = h.makeStatusBar({ battery: 86, dualSimView: true });
   ccCompactBar.bar.__props.window = ccWin;
+  ccCompactBar.bar.__methods.mode = () => 0;
 
-  h.state.bars.push(homeBar.bar, ccCompactBar.bar);
+  h.state.bars.push(homeBar.bar, ccExpandedBar.bar, ccCompactBar.bar);
   h.start();
 
   const cHome = h.getContainer(homeBar.fg);
@@ -1652,9 +1661,12 @@ test("18. Never prunes win=nil Home/Lock/Switcher bars to showRing=0, blocks isC
   assert.equal(extra4.__props.hidden, true);
   assert.equal(extra5.__props.hidden, true);
 
-  // 1) Hard isCCBar=true guard: ccCompactBar never gets showRing=1
-  assert.ok(!h.getContainer(ccCompactBar.fg), "isCCBar=true must not mount DuoCluster container");
-  assert.ok(ccCompactBar.stockViews.every((v) => v.__props.hidden === false));
+  // 1) Distinguish CC(E) vs CC(C): expanded bar (E) is skipped natively; compact bar (C) gets DuoCluster ring!
+  assert.ok(!h.getContainer(ccExpandedBar.fg), "isCCBar=true(E) must not mount DuoCluster container");
+  assert.ok(ccExpandedBar.stockViews.every((v) => v.__props.hidden === false), "isCCBar=true(E) stays native");
+  const cCompact = h.getContainer(ccCompactBar.fg);
+  assert.ok(cCompact && cCompact.__props.hidden === false, "isCCBar=true(C) compact bar must show DuoCluster ring");
+  assert.ok(ccCompactBar.stockViews.every((v) => v.__props.hidden === true), "isCCBar=true(C) stock glyphs hidden");
 
   // 2) Scene switch detaches homeBar (win=nil) for 20 timer ticks (100s): must NEVER prune to showRing=0!
   homeBar.bar.__props.window = null;
@@ -1674,7 +1686,7 @@ test("18. Never prunes win=nil Home/Lock/Switcher bars to showRing=0, blocks isC
   h.triggerDataUpdate(homeBar.bar);
   h.fireAfterTimers();
   assert.equal(dynamic6th.__props.hidden, true, "dynamically added 6th native subview must be hidden on showRing=1");
-  assert.ok(ccCompactBar.stockViews.every((v) => v.__props.hidden === false), "isCCBar=true must stay showRing=0");
+  assert.ok(ccExpandedBar.stockViews.every((v) => v.__props.hidden === false), "isCCBar=true(E) must stay showRing=0");
 });
 
 test("19. Non-CC bars stay showRing=1 continuously with SBStatusBarWindow priority, and detached win=nil pool is capped without showRing=0", () => {
@@ -1690,10 +1702,11 @@ test("19. Non-CC bars stay showRing=1 continuously with SBStatusBarWindow priori
   const lockBar = h.makeStatusBar({ battery: 92, dualSimView: true });
   lockBar.bar.__props.window = lockWin;
 
-  // SBControlCenterWindow (must stay showRing=0 always)
+  // SBControlCenterWindow expanded bar (E) (must stay showRing=0 always)
   const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
   const ccBar = h.makeStatusBar({ battery: 92, dualSimView: true });
   ccBar.bar.__props.window = ccWin;
+  ccBar.bar.__methods.mode = () => 1;
 
   h.state.bars.push(lockBar.bar, mainBar.bar, ccBar.bar);
   h.start();
@@ -1702,8 +1715,8 @@ test("19. Non-CC bars stay showRing=1 continuously with SBStatusBarWindow priori
   const cLock = h.getContainer(lockBar.fg);
   assert.equal(cMain.__props.hidden, false);
   assert.equal(cLock.__props.hidden, false);
-  assert.ok(!h.getContainer(ccBar.fg), "CC bar must never mount container");
-  assert.ok(ccBar.stockViews.every((v) => v.__props.hidden === false), "SBControlCenterWindow bar stays 100% native");
+  assert.ok(!h.getContainer(ccBar.fg), "CC expanded bar (E) must never mount container");
+  assert.ok(ccBar.stockViews.every((v) => v.__props.hidden === false), "SBControlCenterWindow expanded bar (E) stays 100% native");
 
   // Spawn 8 historical detached win=nil non-CC bars to simulate prearm_pool growth
   const detachedBars = [];
@@ -1739,7 +1752,7 @@ test("19. Non-CC bars stay showRing=1 continuously with SBStatusBarWindow priori
   assert.ok(tempBar.stockViews.every((v) => v.__props.hidden === true), "stock views of dropped bar must stay hidden");
 });
 
-test("20. Discovers deeply nested SBHomeScreenWindow status bar via connectedScenes and clears isCCBar latch when pooled bar moves from CC to Home", () => {
+test("20. Discovers deeply nested SBHomeScreenWindow status bar via connectedScenes and clears isCCBar(E) latch when pooled bar moves from CC to Home", () => {
   const h = createJinsbHarness({ numericBool: true });
 
   // 1) Deeply nested SBHomeScreenWindow bar (depth 7) ONLY reachable via UIApplication.connectedScenes (not in views("STUIStatusBar"))
@@ -1755,10 +1768,11 @@ test("20. Discovers deeply nested SBHomeScreenWindow status bar via connectedSce
   cur.__methods["addSubview:"](deepHomeBar.bar);
   h.state.sceneWindows.push(homeWin);
 
-  // 2) Pooled STUIStatusBar that starts in SBControlCenterWindow (isCCBar=true, skipped) and is later reused on SBHomeScreenWindow
+  // 2) Pooled STUIStatusBar that starts as CC expanded bar (E) (skipped) and is later reused on SBHomeScreenWindow
   const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
   const pooledBar = h.makeStatusBar({ battery: 90, dualSimView: true });
   pooledBar.bar.__props.window = ccWin;
+  pooledBar.bar.__methods.mode = () => 1;
   h.state.bars.push(pooledBar.bar);
 
   h.start();
@@ -1768,16 +1782,17 @@ test("20. Discovers deeply nested SBHomeScreenWindow status bar via connectedSce
   assert.ok(cDeep && cDeep.__props.hidden === false, "deep SBHomeScreenWindow bar must be discovered via connectedScenes and show ring");
   assert.ok(deepHomeBar.stockViews.every((v) => v.__props.hidden === true), "deep Home bar stock glyphs must be hidden");
 
-  // While pooledBar is in SBControlCenterWindow, it must be skipped (isCCBar=true)
-  assert.ok(!h.getContainer(pooledBar.fg), "pooled bar in SBControlCenterWindow must be skipped");
+  // While pooledBar is CC expanded bar (E), it must be skipped
+  assert.ok(!h.getContainer(pooledBar.fg), "pooled CC expanded bar (E) must be skipped");
   assert.ok(pooledBar.stockViews.every((v) => v.__props.hidden === false));
 
-  // Now SBStatusBarReusePool moves pooledBar into SBHomeScreenWindow -> CC latch must clear and ring must mount!
+  // Now SBStatusBarReusePool moves pooledBar into SBHomeScreenWindow -> CC(E) latch must clear and ring must mount!
   pooledBar.bar.__props.window = homeWin;
+  pooledBar.bar.__methods.mode = () => 0;
   h.triggerMoveToWindow(pooledBar.bar);
   h.fireAfterTimers();
   const cPooled = h.getContainer(pooledBar.fg);
-  assert.ok(cPooled && cPooled.__props.hidden === false, "pooled bar moved from CC to SBHomeScreenWindow must clear CC latch and show ring");
+  assert.ok(cPooled && cPooled.__props.hidden === false, "pooled bar moved from CC(E) to SBHomeScreenWindow must clear latch and show ring");
   assert.ok(pooledBar.stockViews.every((v) => v.__props.hidden === true), "reused Home bar stock glyphs must be hidden");
 });
 
