@@ -1,7 +1,9 @@
-// DuoCluster 1.2.0 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.3.0 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
+//   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
+//   - All hooks defer work asynchronously via after() so SpringBoard main thread never stalls
 //   - No direct Proxy identity comparison / Map keys (uses isEqual: + DUO_TAG)
 //   - CGPath / CGColor passed opaquely as JSPtr (safe on A19 Pro MTE, jinsb 1.0.11+)
 //   - respondsToSelector: checked & cached before optional getters (fixes Issue #65)
@@ -12,7 +14,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.2.0";
+  const VERSION = "1.3.0";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -59,11 +61,12 @@
   let cfg = null;
   let barRecords = [];
   let hiddenGrabbers = [];
-  let cachedStyleColor = null;
-  let cachedStyleSeq = 0;
-  let colorSeq = 0;
-  let lastStyleAt = 0;
-  let styleTrailingPending = false;
+  let pendingBars = [];
+  let pendingColors = [];
+  let pendingCCBars = [];
+  let pendingFullGlobal = false;
+  let flushScheduled = false;
+  let timerTick = 0;
   let lastKnownState = {
     pct: 100,
     charging: false,
@@ -311,6 +314,21 @@
     return dark;
   }
 
+  function readBarStyleColor(bar) {
+    if (!bar || !responds(bar, "styleAttributes")) return null;
+    const attrs = safeCall(bar, "styleAttributes");
+    if (!attrs) return null;
+    if (responds(attrs, "textColor")) {
+      const tc = safeCall(attrs, "textColor");
+      if (tc) return tc;
+    }
+    if (responds(attrs, "valueForKey:")) {
+      const tc = safeCall(attrs, "valueForKey:", "textColor");
+      if (tc) return tc;
+    }
+    return null;
+  }
+
   function resolveTint(bar, sigColor, rightLblColor, anyLblColor, rec) {
     if (cfg.colorMode === "white") return makeWhite(1, 1);
     if (cfg.colorMode === "black") return makeWhite(0, 1);
@@ -318,12 +336,9 @@
       const rgba = cfg.customRGBA;
       return makeColor(rgba[0], rgba[1], rgba[2], rgba[3]);
     }
+    const barStyle = readBarStyleColor(bar);
     const barFg = responds(bar, "foregroundColor") ? safeCall(bar, "foregroundColor") : null;
-    const latestStyle =
-      cachedStyleSeq > (rec.styleSeq || 0)
-        ? cachedStyleColor || rec.styleColor
-        : rec.styleColor || cachedStyleColor;
-    return sigColor || rightLblColor || latestStyle || barFg || anyLblColor || makeWhite(1, 1);
+    return rec.styleColor || barStyle || barFg || sigColor || rightLblColor || anyLblColor || makeWhite(1, 1);
   }
 
   function isAdaptiveColorMode() {
@@ -922,25 +937,16 @@
     return out;
   }
 
-  function findOwningStatusBar(view) {
-    let cur = safeCall(view, "superview");
-    for (let i = 0; i < 8 && cur; i++) {
-      if (getClassName(cur) === "STUIStatusBar") return cur;
-      cur = safeCall(cur, "superview");
-    }
-    return null;
-  }
-
   function syncBarsUnderView(root, depth) {
     if (!root || depth > 4) return;
     if (getClassName(root) === "STUIStatusBar") {
-      syncBar(root, false);
+      syncBar(root, false, false);
       return;
     }
     if (responds(root, "statusBar")) {
       const sb = safeCall(root, "statusBar");
       if (sb && getClassName(sb) === "STUIStatusBar") {
-        syncBar(sb, false);
+        syncBar(sb, false, false);
         return;
       }
     }
@@ -948,21 +954,6 @@
     if (!subs || !subs.length) return;
     for (let i = 0; i < subs.length; i++) {
       syncBarsUnderView(subs[i], depth + 1);
-    }
-  }
-
-  // Cheap pre-flight before Control Center's first frame: a few messages, no tree walk.
-  function reassertCCBars() {
-    if (!active) return;
-    for (let i = 0; i < barRecords.length; i++) {
-      const rec = barRecords[i];
-      if (!rec.inCC || !rec.container || !rec.hiddenViews.length) continue;
-      if (rec.expanded && cfg.ccBehavior === "expand") continue;
-      for (let j = 0; j < rec.hiddenViews.length; j++) {
-        const v = rec.hiddenViews[j];
-        if (!safeCall(v, "isHidden")) safeCall(v, "setHidden:", true);
-      }
-      if (rec.lastFrameKey && safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", false);
     }
   }
 
@@ -1008,7 +999,10 @@
           const txt = safeCall(sub, "text");
           if (typeof txt === "string") {
             const trimmed = txt.trim();
-            if (CELL_TEXT_RE.test(trimmed)) ctx.stockCellText = trimmed.toUpperCase();
+            if (CELL_TEXT_RE.test(trimmed)) {
+              ctx.stockCellText = trimmed.toUpperCase();
+              ctx.cellLabelView = sub;
+            }
           }
         }
       }
@@ -1066,10 +1060,11 @@
       layers: null,
       labels: null,
       hiddenViews: [],
+      cellLabelView: null,
       lastRenderKey: "",
       lastFrameKey: "",
+      lastSize: 0,
       styleColor: null,
-      styleSeq: 0,
       classified: false,
       roleFinal: false,
       inCC: false,
@@ -1081,14 +1076,21 @@
     return rec;
   }
 
-  function syncBar(bar, fromTimer) {
+  function readCachedCellText(rec) {
+    if (!rec.cellLabelView || !responds(rec.cellLabelView, "text")) return "";
+    const txt = safeCall(rec.cellLabelView, "text");
+    if (typeof txt !== "string") return "";
+    const trimmed = txt.trim();
+    return CELL_TEXT_RE.test(trimmed) ? trimmed.toUpperCase() : "";
+  }
+
+  function syncBar(bar, fromTimer, forceFullScan) {
     if (!bar) return;
     const rec = getOrCreateRecord(bar);
     if (rec.inLayout) return;
     rec.inLayout = true;
 
     try {
-      const host = (responds(bar, "foregroundView") ? safeCall(bar, "foregroundView") : null) || bar;
       if (!active) {
         restoreBarViews(rec);
         return;
@@ -1106,6 +1108,36 @@
         return;
       }
 
+      // Fast path: skip view-tree walk when cached glyphs and container are still attached.
+      if (!forceFullScan && rec.container && rec.hiddenViews.length > 0 && rec.lastFrameKey && rec.lastSize > 0) {
+        let intact = !!safeCall(rec.container, "superview");
+        if (intact) {
+          for (let i = 0; i < rec.hiddenViews.length; i++) {
+            const v = rec.hiddenViews[i];
+            if (!safeCall(v, "superview")) {
+              intact = false;
+              break;
+            }
+            if (!safeCall(v, "isHidden")) safeCall(v, "setHidden:", true);
+          }
+        }
+        if (intact) {
+          const hasWindow = !!safeCall(bar, "window");
+          if (!hasWindow && !rec.inCC) {
+            if (!safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
+            if (fromTimer) rec.windowless++;
+            return;
+          }
+          rec.windowless = 0;
+          if (safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", false);
+          const state = readStatusData(bar, readCachedCellText(rec));
+          const tint = resolveTint(bar, null, null, null, rec);
+          renderWidget(rec, state, tint, rec.lastSize);
+          return;
+        }
+      }
+
+      const host = (responds(bar, "foregroundView") ? safeCall(bar, "foregroundView") : null) || bar;
       if (!rec.container || !equalObj(rec.host, host)) {
         if (rec.container) restoreBarViews(rec);
         const w = createWidget(host);
@@ -1115,6 +1147,7 @@
         rec.labels = w.labels;
         rec.lastRenderKey = "";
         rec.lastFrameKey = "";
+        rec.lastSize = 0;
       } else if (!equalObj(safeCall(rec.container, "superview"), host)) {
         safeCall(host, "addSubview:", rec.container);
       }
@@ -1147,8 +1180,10 @@
         rightLblColor: null,
         anyLblColor: null,
         stockCellText: "",
+        cellLabelView: null,
       };
       walkHost(host, host, rec, hostOffsetX, leftEdgeX, rightEdgeX, ctx, 0);
+      rec.cellLabelView = ctx.cellLabelView;
 
       // Fallback when the structure is unknown (renamed classes): an expanded bar carries signal on the left.
       if (!rec.roleFinal && !rec.expanded && ctx.hasLeftSignal && ctx.battRect) {
@@ -1181,6 +1216,7 @@
       const fx = Math.round(cx - sz / 2.0);
       const fy = Math.round(cy - sz / 2.0);
       const frameKey = fx + "," + fy + "," + sz;
+      rec.lastSize = sz;
 
       if (rec.lastFrameKey !== frameKey) {
         rec.lastFrameKey = frameKey;
@@ -1202,14 +1238,18 @@
     }
   }
 
-  function syncAllBars(fromTimer) {
-    try {
-      const list = views("STUIStatusBar") || [];
-      for (let i = 0; i < list.length; i++) syncBar(list[i], false);
-    } catch (_) {}
+  function syncAllBars(fromTimer, discoverWindows, forceFullScan) {
+    if (discoverWindows || barRecords.length === 0) {
+      try {
+        const list = views("STUIStatusBar") || [];
+        for (let i = 0; i < list.length; i++) syncBar(list[i], fromTimer, !!forceFullScan);
+      } catch (_) {}
+    } else {
+      const list = barRecords.slice();
+      for (let i = 0; i < list.length; i++) syncBar(list[i].bar, fromTimer, !!forceFullScan);
+    }
 
     if (fromTimer) {
-      syncCCRecords();
       const kept = [];
       for (let i = 0; i < barRecords.length; i++) {
         const rec = barRecords[i];
@@ -1274,98 +1314,115 @@
     }
   }
 
+  // ---------------- Async Debounced Flush (Zero Main-Thread Blocking) ----------------
+  function scheduleFlush(delaySec) {
+    if (flushScheduled) return;
+    flushScheduled = true;
+    after(delaySec || 0.05, () => {
+      flushScheduled = false;
+      if (!active) {
+        pendingBars = [];
+        pendingColors = [];
+        pendingCCBars = [];
+        pendingFullGlobal = false;
+        return;
+      }
+      const colors = pendingColors;
+      const bars = pendingBars;
+      const ccBars = pendingCCBars;
+      const doGlobal = pendingFullGlobal;
+      pendingColors = [];
+      pendingBars = [];
+      pendingCCBars = [];
+      pendingFullGlobal = false;
+
+      for (let i = 0; i < colors.length; i++) {
+        const item = colors[i];
+        if (!item || !item.bar) continue;
+        const rec = getOrCreateRecord(item.bar);
+        rec.styleColor = item.color;
+        syncBar(item.bar, false, false);
+      }
+      for (let i = 0; i < ccBars.length; i++) {
+        syncBarsUnderView(ccBars[i], 0);
+      }
+      for (let i = 0; i < bars.length; i++) {
+        const item = bars[i];
+        if (!item || !item.bar) continue;
+        if (item.clearStyle) {
+          const rec = getOrCreateRecord(item.bar);
+          rec.styleColor = null;
+        }
+        syncBar(item.bar, false, false);
+      }
+      if (doGlobal) {
+        syncAllBars(false, false, false);
+      }
+    });
+  }
+
+  function scheduleBarSync(bar, clearStyle) {
+    if (pendingBars.length < 16) pendingBars.push({ bar, clearStyle: !!clearStyle });
+    scheduleFlush(0.05);
+  }
+
+  function scheduleColorSync(bar, color) {
+    if (pendingColors.length < 16) pendingColors.push({ bar, color });
+    scheduleFlush(0.05);
+  }
+
+  function scheduleCCPrepare(ccBar) {
+    if (pendingCCBars.length < 8) pendingCCBars.push(ccBar);
+    scheduleFlush(0.02);
+  }
+
+  function scheduleGlobalSync() {
+    pendingFullGlobal = true;
+    scheduleFlush(0.05);
+  }
+
   // ---------------- Hooks & Lifecycle ----------------
   cfg = readPrefs();
 
-  const hLayout = installHook("STUIStatusBar", "layoutSubviews", (self, orig) => {
+  // Only low-frequency, event-driven hooks — NO layoutSubviews / applyStyleAttributes: / hitTest:.
+  // Every hook returns immediately without cross-process IPC; work runs asynchronously via after().
+  const hData = installHook("STUIStatusBar", "_updateWithAggregatedData:", (self, orig) => {
     orig();
     if (!active) return;
-    syncBar(self, false);
+    scheduleBarSync(self, false);
+  });
+
+  const hStyle = installHook("STUIStatusBar", "_updateStyleAttributes", (self, orig) => {
+    orig();
+    if (!active || !isAdaptiveColorMode()) return;
+    scheduleBarSync(self, true);
   });
 
   const hFg = installHook("STUIStatusBar", "setForegroundColor:", (self, orig, color) => {
     orig();
     if (!active || !isAdaptiveColorMode() || !color) return;
-    const rec = getOrCreateRecord(self);
-    rec.styleColor = color;
-    rec.styleSeq = ++colorSeq;
-    syncBar(self, false);
+    scheduleColorSync(self, color);
   });
 
-  const hStyle = installHook("STUIStatusBarStringView", "applyStyleAttributes:", (self, orig, attributes) => {
-    orig();
-    if (!active || !isAdaptiveColorMode()) return;
-    if (attributes && responds(attributes, "valueForKey:")) {
-      const tc = safeCall(attributes, "valueForKey:", "textColor");
-      if (tc) {
-        const owner = findOwningStatusBar(self);
-        if (owner) {
-          const rec = getOrCreateRecord(owner);
-          rec.styleColor = tc;
-          rec.styleSeq = ++colorSeq;
-        } else {
-          cachedStyleColor = tc;
-          cachedStyleSeq = ++colorSeq;
-        }
-      }
-    }
-    const now = Date.now();
-    if (now - lastStyleAt >= 200) {
-      lastStyleAt = now;
-      for (let i = 0; i < barRecords.length; i++) syncBar(barRecords[i].bar, false);
-      return;
-    }
-    if (styleTrailingPending) return;
-    styleTrailingPending = true;
-    after(0.22, () => {
-      styleTrailingPending = false;
-      lastStyleAt = Date.now();
-      if (!active || !isAdaptiveColorMode()) return;
-      for (let i = 0; i < barRecords.length; i++) syncBar(barRecords[i].bar, false);
-    });
-  });
-
-  // Control Center: no per-frame work from here. Before the first frame, make sure the compact copy still hides
-  // the glyphs iOS may have re-shown while it was offscreen; iOS then crossfades and scales it into the expanded bar.
+  // Control Center: pre-warm compact copy once per presentation and reassert after dismissal.
   const hCCPrep = installHook("CCUIStatusBar", "prepareForPresentation", (self, orig) => {
     const res = orig();
-    if (active) {
-      try {
-        syncBarsUnderView(self, 0);
-      } catch (_) {}
-    }
-    return res;
-  });
-
-  const hCCBegin = installHook("CCUIMainViewController", "_beginPresentationAnimated:interactive:", (self, orig) => {
-    const res = orig();
-    if (active) {
-      try {
-        reassertCCBars();
-        syncAllBars(false);
-        syncCCRecords();
-      } catch (_) {}
-    }
+    if (active) scheduleCCPrepare(self);
     return res;
   });
 
   const hCCDismiss = installHook("CCUIMainViewController", "_endDismissalWithUUID:animated:", (self, orig) => {
     const res = orig();
-    if (active) {
-      try {
-        syncAllBars(false);
-        syncCCRecords();
-      } catch (_) {}
-    }
+    if (active) scheduleGlobalSync();
     return res;
   });
 
-  const hasCCHooks = hCCPrep || hCCBegin || hCCDismiss;
+  const hasCCHooks = hCCPrep || hCCDismiss;
 
-  function syncCCRecords() {
+  function syncCCRecords(forceFullScan) {
     const list = barRecords.slice();
     for (let i = 0; i < list.length; i++) {
-      if (list[i].inCC) syncBar(list[i].bar, false);
+      if (list[i].inCC) syncBar(list[i].bar, false, !!forceFullScan);
     }
   }
 
@@ -1375,14 +1432,18 @@
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
     }
-    syncAllBars(false);
-    syncCCRecords();
+    syncAllBars(false, true, true);
+    syncCCRecords(true);
     syncLSGrabber(active && cfg.hideLSGrabber);
   });
 
   onSwitch((on) => {
     active = !!on;
     if (!active) {
+      pendingBars = [];
+      pendingColors = [];
+      pendingCCBars = [];
+      pendingFullGlobal = false;
       for (let i = 0; i < barRecords.length; i++) restoreBarViews(barRecords[i]);
       restoreGrabbers();
       return;
@@ -1392,18 +1453,22 @@
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
     }
-    syncAllBars(false);
-    syncCCRecords();
+    syncAllBars(false, true, true);
+    syncCCRecords(true);
     syncLSGrabber(cfg.hideLSGrabber);
   });
 
-  // Initial pass + periodic refresh (jinsb rests every() while the display is off).
-  syncAllBars(false);
+  // Initial pass + lightweight 5s refresh (window discovery only every 15s; jinsb rests every() while display is off).
+  syncAllBars(false, true, true);
   syncLSGrabber(active && cfg.hideLSGrabber);
-  every(2.5, () => {
+  every(5.0, () => {
     if (!active) return;
-    syncAllBars(true);
-    if (cfg.hideLSGrabber) syncLSGrabber(true);
+    timerTick++;
+    const discover = barRecords.length === 0 || timerTick % 3 === 0;
+    syncAllBars(true, discover, false);
+    if (cfg.hideLSGrabber && (hiddenGrabbers.length === 0 || timerTick % 3 === 0)) {
+      syncLSGrabber(true);
+    }
   });
 
   const dev = typeof device !== "undefined" ? device : {};
@@ -1414,6 +1479,6 @@
       " ios=" +
       (dev.system || "?") +
       " hooks=" +
-      [hLayout ? "layout" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-", hasCCHooks ? "cc" : "-"].join(",")
+      [hData ? "data" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-", hasCCHooks ? "cc" : "-"].join(",")
   );
 })();

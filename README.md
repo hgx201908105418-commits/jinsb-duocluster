@@ -10,7 +10,7 @@
   - 飞行模式且无 Wi-Fi 时显示飞机剪影，底部 4 个信号点全部置灰。
   - 仅蜂窝网络时在中心显示 `5G` / `5GA` / `5G+` / `LTE` / `4G` 等制式（优先读取系统原状态栏文本，兜底映射 `STStatusBarDataCellularEntry.type`）。
 - **双卡兼容**：针对 `STUIStatusBarDualCellularSignalView` 没有 `activeColor` 的情况做了 `respondsToSelector:` 检查与缓存（规避 `jinsb` Issue #65 日志刷屏），并支持在设置中切换主卡优先、副卡优先或取较强信号。
-- **亮暗自适应与低开销**：结合 `STUIStatusBar.setForegroundColor:`、`STUIStatusBarStringView.applyStyleAttributes:`（200 ms 节流）和 `CIColor` 亮度计算，避免浅色页面白底白字（规避 Issue #82）。状态无变化时跳过全部图层重绘，并禁用隐式 `CATransaction` 动画。
+- **亮暗自适应与零卡顿低开销**：仅 Hook 低频事件（`STUIStatusBar._updateWithAggregatedData:` / `_updateStyleAttributes` / `setForegroundColor:`），不 Hook `layoutSubviews` 或 `STUIStatusBarStringView.applyStyleAttributes:`；所有 Hook 回调内不做同步跨进程树遍历，全部通过 `after()` 异步防抖刷新，并内置缓存快速路径与 5 秒轻量兜底轮询，彻底避免拖慢桌面点击和滑动响应。
 - **安全还原**：为隐藏的原生视图、可选隐藏的锁屏右上角控制中心横条以及自绘容器都注册了 `whenGone()`；关闭插件或退出 `jinsb` 后会自动恢复原生状态栏。
 
 ## 兼容要求

@@ -616,7 +616,11 @@ function createJinsbHarness(opts = {}) {
         : {}),
     });
 
-    const barProps = { foregroundColor: fgColor, window: win };
+    const barProps = { foregroundColor: fgColor, styleTextColor: fgColor, window: win };
+    const styleAttrsObj = makeObj("STUIStatusBarStyleAttributes", {
+      textColor: () => barProps.styleTextColor,
+      "valueForKey:": (k) => (k === "textColor" ? barProps.styleTextColor : null),
+    });
     const bar = makeViewObj(
       "STUIStatusBar",
       { frame: [0, 0, 402, 54], window: win, ...barProps },
@@ -626,9 +630,9 @@ function createJinsbHarness(opts = {}) {
         "setForegroundColor:": (c) => {
           barProps.foregroundColor = c;
         },
+        styleAttributes: () => styleAttrsObj,
         currentData: () => dataObj,
         currentAggregatedData: () => dataObj,
-        layoutSubviews: () => {},
       }
     );
     callRaw(bar, "addSubview:", [fg]);
@@ -680,10 +684,10 @@ function createJinsbHarness(opts = {}) {
     vm.runInContext(TWEAK_SRC, ctx, { filename: "jinsb://com.antigravity.duocluster/tweak.js" });
   }
 
-  function triggerLayout(bar) {
-    const fn = hooks.get("STUIStatusBar|layoutSubviews");
-    assert.ok(fn, "layoutSubviews hook must be installed");
-    fn(wrap(bar), () => {});
+  function triggerDataUpdate(bar) {
+    const fn = hooks.get("STUIStatusBar|_updateWithAggregatedData:");
+    assert.ok(fn, "_updateWithAggregatedData: hook must be installed");
+    fn(wrap(bar), () => {}, null);
   }
 
   function triggerFgColor(bar, color) {
@@ -698,13 +702,12 @@ function createJinsbHarness(opts = {}) {
     );
   }
 
-  function triggerStyleAttrs(stringView, textColor) {
-    const fn = hooks.get("STUIStatusBarStringView|applyStyleAttributes:");
-    assert.ok(fn, "applyStyleAttributes: hook must be installed");
-    const attrs = makeObj("STUIStatusBarStyleAttributes", {
-      "valueForKey:": (k) => (k === "textColor" ? textColor : null),
+  function triggerStyleUpdate(bar, textColor) {
+    const fn = hooks.get("STUIStatusBar|_updateStyleAttributes");
+    assert.ok(fn, "_updateStyleAttributes hook must be installed");
+    fn(wrap(bar), () => {
+      bar.__props.styleTextColor = textColor;
     });
-    fn(wrap(stringView), () => {}, wrap(attrs));
   }
 
   const ccVC = makeObj("CCUIMainViewController", {});
@@ -713,12 +716,6 @@ function createJinsbHarness(opts = {}) {
     const fn = hooks.get("CCUIStatusBar|prepareForPresentation");
     assert.ok(fn, "CCUIStatusBar prepareForPresentation hook must be installed");
     fn(wrap(ccStatusBar), () => {});
-  }
-
-  function triggerCCBegin(interactive = true) {
-    const fn = hooks.get("CCUIMainViewController|_beginPresentationAnimated:interactive:");
-    assert.ok(fn, "CC begin presentation hook must be installed");
-    fn(wrap(ccVC), () => {}, true, interactive);
   }
 
   function triggerCCDismiss(animated = true) {
@@ -779,16 +776,17 @@ function createJinsbHarness(opts = {}) {
     goneCalls,
     errors,
     stats,
+    hooks,
+    timers,
     txBalance,
     makeColorObj,
     makeViewObj,
     makeStatusBar,
     start,
-    triggerLayout,
+    triggerDataUpdate,
     triggerFgColor,
-    triggerStyleAttrs,
+    triggerStyleUpdate,
     triggerCCPrepare,
-    triggerCCBegin,
     triggerCCDismiss,
     fireEveryTicks,
     fireAfterTimers,
@@ -965,7 +963,7 @@ test("5. Airplane mode shows plane silhouette and dims all 4 dots", () => {
   assert.equal(L.dotInactive.__props.path.__ptrMeta.ops.length, 4);
 });
 
-test("6. Adaptive light/dark switch via setForegroundColor: and applyStyleAttributes: (Issue #82)", () => {
+test("6. Adaptive light/dark switch via setForegroundColor: and _updateStyleAttributes (Issue #82)", () => {
   const h = createJinsbHarness();
   const white = h.makeColorObj(1, 1, 1, 1);
   const black = h.makeColorObj(0, 0, 0, 1);
@@ -979,14 +977,16 @@ test("6. Adaptive light/dark switch via setForegroundColor: and applyStyleAttrib
   assert.equal(h.rgbHex(L.dotActive.__props.fillColor), "#ffffff");
   assert.ok(Math.abs(L.track.__props.strokeColor.__ptrMeta.a - 0x55 / 255) < 0.01);
 
-  // Switch bar to black (light background app)
+  // Switch bar to black (light background app) — async debounced
   h.triggerFgColor(sb.bar, black);
+  h.fireAfterTimers();
   assert.equal(h.rgbHex(L.dotActive.__props.fillColor), "#000000");
   assert.equal(LB.pct.__props.textColor.__props.r, 0);
   assert.ok(Math.abs(L.track.__props.strokeColor.__ptrMeta.a - 0x38 / 255) < 0.01);
 
-  // Switch back to white via style attributes burst
-  h.triggerStyleAttrs(sb.clock, white);
+  // Switch back to white via STUIStatusBar._updateStyleAttributes
+  sb.barProps.styleTextColor = white;
+  h.triggerStyleUpdate(sb.bar, white);
   h.fireAfterTimers();
   assert.equal(h.rgbHex(L.dotActive.__props.fillColor), "#ffffff");
 });
@@ -1001,7 +1001,8 @@ test("7. Diff-keyed render cache performs zero setPath: calls when state is unch
   assert.ok(baseline > 0, "initial render must draw layers");
 
   for (let i = 0; i < 5; i++) {
-    h.triggerLayout(sb.bar);
+    h.triggerDataUpdate(sb.bar);
+    h.fireAfterTimers();
     h.fireEveryTicks(1);
   }
   assert.equal(h.stats.setPathCalls, baseline, "unchanged state must not redraw any CGPath");
@@ -1131,9 +1132,9 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
   assert.equal(h.errors.length, 0);
   assert.ok(h.logs.some((l) => l.includes("cc")), "startup log should report CC hooks installed");
 
-  // 1) prepareForPresentation discovers compactTrailingBar, hides its 3 stock glyphs, and aligns ring with mainBar
+  // 1) prepareForPresentation discovers compactTrailingBar asynchronously, hides its 3 stock glyphs, and aligns ring with mainBar
   h.triggerCCPrepare(ccStatusBar);
-  h.triggerCCBegin(true);
+  h.fireAfterTimers();
 
   assert.equal(cSim.__props.hidden, true);
   assert.equal(cWifi.__props.hidden, true);
@@ -1160,24 +1161,27 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
   const expandedContainer = h.getContainer(expandedBar.fg);
   assert.ok(!expandedContainer || expandedContainer.__props.hidden === true, "expanded CC bar must stay stock");
 
-  // 3) Style updates from expandedBar's white carrier label must NOT poison mainBar or compactTrailingBar black tint
-  h.triggerStyleAttrs(carrier, white);
+  // 3) Style updates from expandedBar's white styleAttributes must NOT poison mainBar or compactTrailingBar black tint
+  expandedBar.barProps.styleTextColor = white;
+  h.triggerStyleUpdate(expandedBar.bar, white);
   h.fireAfterTimers();
   assert.equal(h.rgbHex(h.getLayers(mainContainer).dotActive.__props.fillColor), "#000000");
   assert.equal(h.rgbHex(h.getLayers(compactContainer).dotActive.__props.fillColor), "#000000");
 
-  // 4) Pre-flight re-hides stock glyph and syncs battery on compactTrailingBar before frame 1
+  // 4) Next prepareForPresentation re-hides stock glyph and syncs battery on compactTrailingBar
   mainBar.dataState.battery = 42;
   compactTrailingBar.dataState.battery = 42;
   cWifi.__methods["setHidden:"](false);
-  h.triggerCCBegin(true);
-  assert.equal(cWifi.__props.hidden, true, "reassert/sync on begin must re-hide compact stock glyph");
+  h.triggerCCPrepare(ccStatusBar);
+  h.fireAfterTimers();
+  assert.equal(cWifi.__props.hidden, true, "prepareForPresentation must re-hide compact stock glyph");
   assert.equal(h.getLabels(compactContainer).pct.__props.text, "42");
 
-  // 5) Dismissal immediately re-hides any re-shown stock glyph on mainBar (zero post-dismissal flash)
+  // 5) Dismissal re-hides any re-shown stock glyph on mainBar asynchronously
   mainBar.stockViews[1].__methods["setHidden:"](false);
   h.triggerCCDismiss(true);
-  assert.equal(mainBar.stockViews[1].__props.hidden, true, "dismissal must immediately restore DuoCluster over mainBar");
+  h.fireAfterTimers();
+  assert.equal(mainBar.stockViews[1].__props.hidden, true, "dismissal must restore DuoCluster over mainBar");
 });
 
 test("11. Control Center keep-right mode preserves left dual-SIM glyphs and keeps ring on right", () => {
@@ -1270,6 +1274,49 @@ test("12. Color modes support Duo Style, Duo Dynamic, and Auto adaptive coloring
   assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#ffffff");
 
   h.triggerFgColor(sb.bar, black);
+  h.fireAfterTimers();
   assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#000000");
 });
+
+test("13. Performance guard: no high-frequency UIKit hooks, no fast timers, and hooks defer all drawing asynchronously", () => {
+  const h = createJinsbHarness();
+  const black = h.makeColorObj(0, 0, 0, 1);
+  const sb = h.makeStatusBar({ dualSimView: true, battery: 64 });
+  h.state.bars.push(sb.bar);
+  h.start();
+
+  const forbidden = [
+    "STUIStatusBar|layoutSubviews",
+    "STUIStatusBarStringView|applyStyleAttributes:",
+    "UIView|layoutSubviews",
+    "UIView|hitTest:withEvent:",
+    "UIView|setFrame:",
+    "UIView|setAlpha:",
+    "CCUIMainViewController|_beginPresentationAnimated:interactive:",
+  ];
+  for (const key of forbidden) {
+    assert.equal(h.hooks.has(key), false, `high-frequency hook must NOT be installed: ${key}`);
+  }
+
+  const everyTimers = h.timers.filter((t) => t.kind === "every" && !t.cancelled);
+  assert.ok(everyTimers.length <= 1, "at most one periodic timer should run");
+  for (const t of everyTimers) {
+    assert.ok(t.delay >= 3.0, `periodic timer must be >= 3s, got ${t.delay}s`);
+  }
+
+  // Hooks must not synchronously redraw while SpringBoard's main thread is blocked inside the hook
+  const beforePaths = h.stats.setPathCalls;
+  sb.dataState.battery = 33;
+  h.triggerDataUpdate(sb.bar);
+  h.triggerFgColor(sb.bar, black);
+  h.triggerStyleUpdate(sb.bar, black);
+  h.triggerCCDismiss(true);
+  assert.equal(h.stats.setPathCalls, beforePaths, "hooks must defer work asynchronously via after()");
+
+  // Once after() fires, the batched update runs
+  h.fireAfterTimers();
+  assert.ok(h.stats.setPathCalls > beforePaths, "deferred after() flush must apply pending update");
+  assert.equal(h.getLabels(h.getContainer(sb.fg)).pct.__props.text, "33");
+});
+
 
