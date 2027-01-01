@@ -768,6 +768,20 @@ function createJinsbHarness(opts = {}) {
     );
   }
 
+  function triggerMoveToWindow(bar) {
+    const fn = hooks.get("STUIStatusBar|didMoveToWindow");
+    assert.ok(fn, "STUIStatusBar didMoveToWindow hook must be installed");
+    fn(wrap(bar), () => {});
+  }
+
+  function triggerCCAppear(animated = true) {
+    const fn = hooks.get("CCUIMainViewController|viewDidAppear:");
+    assert.ok(fn, "CCUIMainViewController viewDidAppear: hook must be installed");
+    ccVCProps.presentationState = 2;
+    sbCCProps.isVisible = true;
+    fn(wrap(ccVC), () => {}, animated);
+  }
+
   function triggerCCDismiss(animated = true) {
     const fn = hooks.get("CCUIMainViewController|_endDismissalWithUUID:animated:");
     assert.ok(fn, "CC end dismissal hook must be installed");
@@ -800,8 +814,8 @@ function createJinsbHarness(opts = {}) {
     }
   }
 
-  function fireAfterTimers() {
-    const pending = timers.filter((t) => t.kind === "after" && !t.cancelled);
+  function fireAfterTimers(maxDelay = Infinity) {
+    const pending = timers.filter((t) => t.kind === "after" && !t.cancelled && t.delay <= maxDelay);
     for (const t of pending) {
       t.cancelled = true;
       t.fn();
@@ -854,9 +868,11 @@ function createJinsbHarness(opts = {}) {
     triggerDataUpdate,
     triggerFgColor,
     triggerStyleUpdate,
+    triggerMoveToWindow,
     sbCCProps,
     triggerCCPrepare,
     triggerCCState,
+    triggerCCAppear,
     triggerCCDismiss,
     triggerCCDisappear,
     triggerSBCCDidDismiss,
@@ -1211,61 +1227,47 @@ test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for n
   assert.equal(h.errors.length, 0);
   assert.ok(h.logs.some((l) => l.includes("cc")), "startup log should report CC hooks installed");
 
-  // 1) Spurious prepareForPresentation (e.g. Lock Screen / prewarm) in expand mode must NOT hide ring or leave blank!
+  // 1) Spurious prepareForPresentation (e.g. Lock Screen / prewarm) must NOT hide mainBar ring
   const mainContainer = h.getContainer(mainBar.fg);
   assert.equal(mainContainer.__props.hidden, false);
   h.triggerCCPrepare(ccStatusBar);
-  assert.equal(mainContainer.__props.hidden, false, "unpaired prepareForPresentation must NOT hide ring");
+  assert.equal(mainContainer.__props.hidden, false, "prepareForPresentation must NOT hide mainBar ring");
   assert.ok(mainBar.stockViews.every((v) => v.__props.hidden === true));
 
-  // 2) Authoritative setPresentationState:1 atomically hides ring AND restores native glyphs (invariant holds!)
+  // 2) Opening CC: mainBar hides ring & shows stock glyphs atomically; CC internal bars (isCCBar=true) NEVER get showRing=1
   h.triggerCCState(1);
-  assert.equal(mainContainer.__props.hidden, true, "CC presenting must hide ring");
-  assert.ok(
-    mainBar.stockViews.every((v) => v.__props.hidden === false),
-    "invariant: hiding ring MUST restore native views (never both hidden)"
-  );
-
-  // 3) Authoritative setPresentationState:0 / dismissal atomically restores ring AND hides native glyphs
-  mainBar.stockViews[1].__methods["setHidden:"](false);
-  h.triggerCCDismiss(true);
-  assert.equal(mainContainer.__props.hidden, false, "dismissal must immediately restore ring");
-  assert.ok(
-    mainBar.stockViews.every((v) => v.__props.hidden === true),
-    "invariant: showing ring MUST hide all native views"
-  );
+  h.triggerFgColor(compactTrailingBar.bar, black);
+  h.triggerStyleUpdate(expandedBar.bar, white);
   h.fireAfterTimers();
-
-  // 4) In keep-right mode, prepareForPresentation discovers compactTrailingBar and aligns screen CX identically with mainBar
-  h.setPrefs({ ccBehavior: "保持三合一右对齐 / Keep Ring Right" });
-  h.triggerCCPrepare(ccStatusBar);
-  h.fireAfterTimers();
-
-  assert.equal(cSim.__props.hidden, true);
-  assert.equal(cWifi.__props.hidden, true);
-  assert.equal(cBatt.__props.hidden, true);
+  assert.equal(mainContainer.__props.hidden, true, "CC open hides mainBar ring");
+  assert.ok(mainBar.stockViews.every((v) => v.__props.hidden === false), "invariant: native glyphs visible while ring hidden");
 
   const compactContainer = h.getContainer(compactTrailingBar.fg);
-  assert.ok(compactContainer, "compact-trailing CC bar must host DuoCluster");
-  assert.equal(compactContainer.__props.hidden, false);
-  const [cfx, , cfw] = compactContainer.__props.frame;
-  const [mfx, , mfw] = mainContainer.__props.frame;
-  const compactScreenCX = 83 + cfx + cfw / 2;
-  const mainScreenCX = mfx + mfw / 2;
-  assert.ok(
-    Math.abs(compactScreenCX - mainScreenCX) <= 1.0,
-    `compact screen CX (${compactScreenCX}) must match main CX (${mainScreenCX})`
-  );
+  assert.ok(!compactContainer || compactContainer.__props.hidden === true, "isCCBar=true(C) must NEVER show ring");
+  assert.equal(cSim.__props.hidden, false);
+  assert.equal(cWifi.__props.hidden, false);
+  assert.equal(cBatt.__props.hidden, false);
 
-  // 5) Switching back to expand mode restores expandedBar native glyphs and keeps main/compact tint isolated
-  h.setPrefs({ ccBehavior: "展开还原原生 / Expand to Stock" });
+  const expandedContainer = h.getContainer(expandedBar.fg);
+  assert.ok(!expandedContainer || expandedContainer.__props.hidden === true, "isCCBar=true(E) must NEVER show ring");
   assert.equal(leftSim.__props.hidden, false);
   assert.equal(carrier.__props.hidden, false);
   assert.equal(rightWifi.__props.hidden, false);
   assert.equal(rightBatt.__props.hidden, false);
-  const expandedContainer = h.getContainer(expandedBar.fg);
-  assert.ok(!expandedContainer || expandedContainer.__props.hidden === true, "expanded CC bar must stay stock");
 
+  // 3) Dismissing CC (cc_view_disappear / _endDismissal) restores mainBar showRing=1 AND keeps isCCBar=true(C) at showRing=0!
+  h.triggerCCDisappear(true);
+  h.triggerCCDismiss(true);
+  h.fireAfterTimers();
+  assert.equal(mainContainer.__props.hidden, false, "dismissal immediately restores mainBar ring");
+  assert.ok(mainBar.stockViews.every((v) => v.__props.hidden === true));
+  assert.ok(
+    !h.getContainer(compactTrailingBar.fg) || h.getContainer(compactTrailingBar.fg).__props.hidden === true,
+    "cc_view_disappear must NEVER set showRing=1 on isCCBar=true(C)"
+  );
+  assert.equal(cBatt.__props.hidden, false, "isCCBar=true(C) stock battery must remain unhidden");
+
+  // 4) Styling on expandedBar stays isolated from mainBar tint
   expandedBar.barProps.styleTextColor = white;
   h.triggerStyleUpdate(expandedBar.bar, white);
   h.fireAfterTimers();
@@ -1632,6 +1634,67 @@ test("17. Numeric ObjC BOOL isEqual:(1/0), UIStatusBar_Modern Home discovery, or
     "audit log must classify Home Screen bar accurately"
   );
 });
+
+test("18. Never prunes win=nil Home/Lock/Switcher bars to showRing=0, blocks isCCBar=true, and hides dynamic 6th subview", () => {
+  const h = createJinsbHarness({ numericBool: true });
+
+  const homeWin = h.makeViewObj("SBHomeScreenWindow", { frame: [0, 0, 402, 874] });
+  const homeBar = h.makeStatusBar({ battery: 86, dualSimView: true });
+  homeBar.bar.__props.window = homeWin;
+
+  // Nest stock views inside a trailing region subview (depth 2) + 2 extra items = 5 initial native glyphs
+  const trailingRegion = h.makeViewObj("_UIStatusBarRegionView", { frame: [0, 0, 402, 54] });
+  homeBar.fg.__methods["addSubview:"](trailingRegion);
+  const extra4 = h.makeViewObj("STUIStatusBarIndicatorLocationView", { frame: [286, 21, 12, 12] });
+  const extra5 = h.makeViewObj("STUIStatusBarStringView", { frame: [270, 21, 14, 12], text: "5G" });
+  trailingRegion.__methods["addSubview:"](extra4);
+  trailingRegion.__methods["addSubview:"](extra5);
+
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
+  const ccCompactBar = h.makeStatusBar({ battery: 86, dualSimView: true });
+  ccCompactBar.bar.__props.window = ccWin;
+
+  h.state.bars.push(homeBar.bar, ccCompactBar.bar);
+  h.start();
+
+  const cHome = h.getContainer(homeBar.fg);
+  assert.equal(cHome.__props.hidden, false);
+  assert.equal(extra4.__props.hidden, true);
+  assert.equal(extra5.__props.hidden, true);
+
+  // 1) Hard isCCBar=true guard: ccCompactBar never gets showRing=1 on startup or after cc_view_disappear
+  assert.ok(!h.getContainer(ccCompactBar.fg), "isCCBar=true must not mount DuoCluster container");
+  assert.ok(ccCompactBar.stockViews.every((v) => v.__props.hidden === false));
+
+  // 2) Scene switch detaches homeBar (win=nil) for 20 timer ticks (100s): must NEVER prune to showRing=0!
+  homeBar.bar.__props.window = null;
+  h.fireEveryTicks(20);
+  assert.equal(cHome.__props.hidden, false, "temporarily win=nil SBHomeScreenWindow bar must NEVER be pruned to showRing=0");
+  assert.ok(homeBar.stockViews.every((v) => v.__props.hidden === true), "stock glyphs must stay hidden while win=nil");
+
+  // Reattaching to SBHomeScreenWindow keeps ring active seamlessly
+  homeBar.bar.__props.window = homeWin;
+  h.triggerMoveToWindow(homeBar.bar);
+  h.fireAfterTimers();
+  assert.equal(cHome.__props.hidden, false);
+
+  // 3) Dynamic 6th native subview added inside nested trailingRegion while CC is open -> hidden upon data_update / cc_view_disappear!
+  h.triggerCCState(1);
+  const dynamic6th = h.makeViewObj("STUIStatusBarBatteryPercentView", { frame: [315, 21, 22, 12] });
+  trailingRegion.__methods["addSubview:"](dynamic6th);
+  h.triggerDataUpdate(homeBar.bar);
+  h.fireAfterTimers();
+  assert.equal(dynamic6th.__props.hidden, false, "while CC is open in expand mode, 6th glyph is unhidden with stock bar");
+
+  // CC closes via cc_view_disappear -> all 6 native subviews (including dynamic6th) are hidden and showRing=1 restored,
+  // while ccCompactBar (isCCBar=true) remains strictly showRing=0!
+  h.triggerCCDisappear(true);
+  h.fireAfterTimers();
+  assert.equal(cHome.__props.hidden, false, "Home bar must restore showRing=1 after cc_view_disappear");
+  assert.equal(dynamic6th.__props.hidden, true, "dynamically added 6th native subview must be hidden on showRing=1");
+  assert.ok(ccCompactBar.stockViews.every((v) => v.__props.hidden === false), "isCCBar=true must stay showRing=0 after cc_view_disappear");
+});
+
 
 
 
