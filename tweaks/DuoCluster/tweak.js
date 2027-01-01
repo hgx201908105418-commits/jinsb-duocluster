@@ -1,4 +1,4 @@
-// DuoCluster 1.1.0 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.2.0 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
@@ -12,7 +12,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.1.0";
+  const VERSION = "1.2.0";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -64,9 +64,6 @@
   let colorSeq = 0;
   let lastStyleAt = 0;
   let styleTrailingPending = false;
-  let ccPresenting = false;
-  let ccProgress = 0;
-  let ccGen = 0;
   let lastKnownState = {
     pct: 100,
     charging: false,
@@ -879,77 +876,100 @@
     return null;
   }
 
-  function isControlCenterBar(bar, ctx) {
-    if (ctx && ctx.hasLeftSignal && ctx.battRect) return true;
-    let cur = bar;
+  function isCCClassName(cn) {
+    return cn.indexOf("CCUI") === 0 || cn.indexOf("ControlCenter") >= 0;
+  }
+
+  // Control Center's CCUIStatusBar owns two STUIStatusBars: a compact-trailing copy that sits exactly where the
+  // SpringBoard bar is (alpha = 1 - progress, plus a scale transform) and an expanded one (mode 1, fades in).
+  // iOS morphs between them in-process at full frame rate. So the ring belongs on the compact copy, and only the
+  // expanded bar is handed back to the system — then the native crossfade carries the ring into the stock bar.
+  function classifyBar(bar) {
+    const out = { inCC: false, expanded: false, definitive: false, settled: false };
+    const chain = [bar];
+    let cur = safeCall(bar, "superview");
     for (let i = 0; i < 10 && cur; i++) {
-      const cn = getClassName(cur);
-      if (cn.indexOf("CCUI") === 0 || cn.indexOf("ControlCenter") >= 0) return true;
+      chain.push(cur);
+      if (isCCClassName(getClassName(cur))) out.inCC = true;
+      if (responds(cur, "expandedStatusBar")) {
+        const exp = safeCall(cur, "expandedStatusBar");
+        if (exp) {
+          const expInner = responds(exp, "statusBar") ? safeCall(exp, "statusBar") : null;
+          out.inCC = true;
+          out.expanded = containsObj(chain, exp) || !!(expInner && equalObj(expInner, bar));
+          out.definitive = true;
+          out.settled = true;
+          return out;
+        }
+      }
       cur = safeCall(cur, "superview");
     }
     const win = safeCall(bar, "window");
-    if (win) {
-      const wn = getClassName(win);
-      if (wn.indexOf("CCUI") === 0 || wn.indexOf("ControlCenter") >= 0) return true;
+    if (win && isCCClassName(getClassName(win))) out.inCC = true;
+    if (out.inCC) {
+      let m = responds(bar, "mode") ? Number(safeCall(bar, "mode")) : NaN;
+      if (!Number.isFinite(m) && chain.length > 1 && responds(chain[1], "mode")) {
+        m = Number(safeCall(chain[1], "mode"));
+      }
+      if (Number.isFinite(m)) {
+        out.expanded = m === 1;
+        out.definitive = true;
+        out.settled = true;
+        return out;
+      }
     }
-    return false;
+    if (win && !out.inCC) out.settled = true;
+    return out;
   }
 
-  function resetCCVisual(rec) {
-    if (!rec || !rec.container) return;
-    if (rec.lastCCKey === "1,1") return;
-    rec.lastCCKey = "1,1";
-    const CATransaction = safeClass("CATransaction");
-    if (CATransaction) {
-      safeCall(CATransaction, "begin");
-      safeCall(CATransaction, "setDisableActions:", true);
+  function findOwningStatusBar(view) {
+    let cur = safeCall(view, "superview");
+    for (let i = 0; i < 8 && cur; i++) {
+      if (getClassName(cur) === "STUIStatusBar") return cur;
+      cur = safeCall(cur, "superview");
     }
-    try {
-      safeCall(rec.container, "setAlpha:", 1.0);
-      safeCall(rec.container, "setTransform:", [1, 0, 0, 1, 0, 0]);
-    } finally {
-      if (CATransaction) safeCall(CATransaction, "commit");
-    }
+    return null;
   }
 
-  function applyCCVisual(rec) {
-    if (!rec || !rec.container) return;
-    if (!active || cfg.ccBehavior !== "expand" || rec.isCCBar) {
-      resetCCVisual(rec);
+  function syncBarsUnderView(root, depth) {
+    if (!root || depth > 4) return;
+    if (getClassName(root) === "STUIStatusBar") {
+      syncBar(root, false);
       return;
     }
-    const p = ccPresenting ? ccProgress : 0;
-    const t = clamp(p * 2.4, 0.0, 1.0);
-    const alpha = Math.round((1.0 - t) * 1000) / 1000;
-    const sc = Math.round((1.0 + t * 0.16) * 1000) / 1000;
-    const key = alpha + "," + sc;
-    if (rec.lastCCKey === key) return;
-    rec.lastCCKey = key;
-
-    const CATransaction = safeClass("CATransaction");
-    if (CATransaction) {
-      safeCall(CATransaction, "begin");
-      safeCall(CATransaction, "setDisableActions:", true);
+    if (responds(root, "statusBar")) {
+      const sb = safeCall(root, "statusBar");
+      if (sb && getClassName(sb) === "STUIStatusBar") {
+        syncBar(sb, false);
+        return;
+      }
     }
-    try {
-      safeCall(rec.container, "setAlpha:", alpha);
-      safeCall(rec.container, "setTransform:", [sc, 0, 0, sc, 0, 0]);
-    } finally {
-      if (CATransaction) safeCall(CATransaction, "commit");
+    const subs = safeCall(root, "subviews");
+    if (!subs || !subs.length) return;
+    for (let i = 0; i < subs.length; i++) {
+      syncBarsUnderView(subs[i], depth + 1);
     }
   }
 
-  function applyCCVisualAll() {
+  // Cheap pre-flight before Control Center's first frame: a few messages, no tree walk.
+  function reassertCCBars() {
+    if (!active) return;
     for (let i = 0; i < barRecords.length; i++) {
-      applyCCVisual(barRecords[i]);
+      const rec = barRecords[i];
+      if (!rec.inCC || !rec.container || !rec.hiddenViews.length) continue;
+      if (rec.expanded && cfg.ccBehavior === "expand") continue;
+      for (let j = 0; j < rec.hiddenViews.length; j++) {
+        const v = rec.hiddenViews[j];
+        if (!safeCall(v, "isHidden")) safeCall(v, "setHidden:", true);
+      }
+      if (rec.lastFrameKey && safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", false);
     }
   }
 
-  function walkHost(view, host, rec, hostW, rightEdgeX, ctx, depth) {
+  function walkHost(view, host, rec, hostOffsetX, leftEdgeX, rightEdgeX, ctx, depth) {
     if (!view || depth > MAX_WALK_DEPTH) return;
     const subs = safeCall(view, "subviews");
     if (!subs || !subs.length) return;
-    const leftEdgeX = hostW * LEFT_REGION_RATIO;
 
     for (let i = 0; i < subs.length; i++) {
       const sub = subs[i];
@@ -963,9 +983,9 @@
         const conv = safeCall(view, "convertRect:toView:", frame, host);
         r = conv && conv.length === 4 ? conv : frame;
       }
-      const midX = r ? r[0] + r[2] / 2.0 : -1;
-      const rightRegion = !!(r && midX > rightEdgeX);
-      const leftRegion = !!(r && midX >= 0 && midX < leftEdgeX);
+      const refMidX = r ? hostOffsetX + r[0] + r[2] / 2.0 : -1;
+      const rightRegion = !!(r && refMidX > rightEdgeX);
+      const leftRegion = !!(r && refMidX >= 0 && refMidX < leftEdgeX);
 
       if (leftRegion && isKnownGlyphClass(cn) && (cn.indexOf("Cellular") >= 0 || cn.indexOf("Signal") >= 0)) {
         const isHid = !!safeCall(sub, "isHidden");
@@ -1022,7 +1042,7 @@
         }
       }
 
-      if (!isLeaf) walkHost(sub, host, rec, hostW, rightEdgeX, ctx, depth + 1);
+      if (!isLeaf) walkHost(sub, host, rec, hostOffsetX, leftEdgeX, rightEdgeX, ctx, depth + 1);
     }
   }
 
@@ -1032,10 +1052,7 @@
       safeCall(rec.hiddenViews[i], "setHidden:", false);
     }
     rec.hiddenViews = [];
-    if (rec.container) {
-      resetCCVisual(rec);
-      safeCall(rec.container, "setHidden:", true);
-    }
+    if (rec.container && !safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
   }
 
   function getOrCreateRecord(bar) {
@@ -1051,10 +1068,12 @@
       hiddenViews: [],
       lastRenderKey: "",
       lastFrameKey: "",
-      lastCCKey: "1,1",
       styleColor: null,
       styleSeq: 0,
-      isCCBar: false,
+      classified: false,
+      roleFinal: false,
+      inCC: false,
+      expanded: false,
       windowless: 0,
       inLayout: false,
     };
@@ -1075,9 +1094,14 @@
         return;
       }
 
-      const ancestorCC = isControlCenterBar(bar, null);
-      if (ancestorCC) rec.isCCBar = true;
-      if (rec.isCCBar && cfg.ccBehavior === "expand") {
+      if (!rec.classified) {
+        const role = classifyBar(bar);
+        rec.inCC = role.inCC;
+        rec.expanded = role.expanded;
+        rec.roleFinal = role.definitive;
+        rec.classified = role.definitive || role.settled;
+      }
+      if (rec.expanded && cfg.ccBehavior === "expand") {
         restoreBarViews(rec);
         return;
       }
@@ -1091,7 +1115,6 @@
         rec.labels = w.labels;
         rec.lastRenderKey = "";
         rec.lastFrameKey = "";
-        rec.lastCCKey = "1,1";
       } else if (!equalObj(safeCall(rec.container, "superview"), host)) {
         safeCall(host, "addSubview:", rec.container);
       }
@@ -1099,7 +1122,21 @@
       const bounds = safeCall(host, "bounds");
       const hostW = bounds && bounds[2] > 0 ? bounds[2] : (typeof device !== "undefined" ? device.width : 402);
       const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
-      const rightEdgeX = hostW * RIGHT_REGION_RATIO;
+      let topView = host;
+      for (let d = 0; d < 12; d++) {
+        const sv = safeCall(topView, "superview");
+        if (!sv) break;
+        topView = sv;
+      }
+      const topBounds = !equalObj(topView, host) ? safeCall(topView, "bounds") : null;
+      const hostInTop =
+        topBounds && topBounds[2] >= hostW
+          ? safeCall(host, "convertRect:toView:", [0, 0, hostW, hostH], topView)
+          : null;
+      const refW = hostInTop && hostInTop.length === 4 ? topBounds[2] : hostW;
+      const hostOffsetX = hostInTop && hostInTop.length === 4 ? hostInTop[0] : 0;
+      const rightEdgeX = refW * RIGHT_REGION_RATIO;
+      const leftEdgeX = refW * LEFT_REGION_RATIO;
 
       const ctx = {
         anyVisible: false,
@@ -1111,10 +1148,12 @@
         anyLblColor: null,
         stockCellText: "",
       };
-      walkHost(host, host, rec, hostW, rightEdgeX, ctx, 0);
+      walkHost(host, host, rec, hostOffsetX, leftEdgeX, rightEdgeX, ctx, 0);
 
-      if (isControlCenterBar(bar, ctx)) {
-        rec.isCCBar = true;
+      // Fallback when the structure is unknown (renamed classes): an expanded bar carries signal on the left.
+      if (!rec.roleFinal && !rec.expanded && ctx.hasLeftSignal && ctx.battRect) {
+        rec.expanded = true;
+        rec.classified = true;
         if (cfg.ccBehavior === "expand") {
           restoreBarViews(rec);
           return;
@@ -1122,7 +1161,8 @@
       }
 
       const hasWindow = !!safeCall(bar, "window");
-      const show = active && ctx.anyVisible && hasWindow;
+      // Control Center's compact copy stays prepared while offscreen, so its first frame already shows the ring.
+      const show = active && ctx.anyVisible && (hasWindow || rec.inCC);
       if (!show) {
         if (!safeCall(rec.container, "isHidden")) safeCall(rec.container, "setHidden:", true);
         if (fromTimer) rec.windowless = hasWindow ? 0 : rec.windowless + 1;
@@ -1155,7 +1195,6 @@
       }
 
       renderWidget(rec, state, tint, sz);
-      applyCCVisual(rec);
     } catch (e) {
       logOnce("syncErr", "syncBar failed: " + String(e).slice(0, 180));
     } finally {
@@ -1170,9 +1209,15 @@
     } catch (_) {}
 
     if (fromTimer) {
+      syncCCRecords();
       const kept = [];
       for (let i = 0; i < barRecords.length; i++) {
         const rec = barRecords[i];
+        // Control Center reuses its status bars for every presentation: keep them prepared while offscreen.
+        if (rec.inCC) {
+          kept.push(rec);
+          continue;
+        }
         const hasWin = !!safeCall(rec.bar, "window");
         if (!hasWin) rec.windowless++;
         else rec.windowless = 0;
@@ -1253,8 +1298,15 @@
     if (attributes && responds(attributes, "valueForKey:")) {
       const tc = safeCall(attributes, "valueForKey:", "textColor");
       if (tc) {
-        cachedStyleColor = tc;
-        cachedStyleSeq = ++colorSeq;
+        const owner = findOwningStatusBar(self);
+        if (owner) {
+          const rec = getOrCreateRecord(owner);
+          rec.styleColor = tc;
+          rec.styleSeq = ++colorSeq;
+        } else {
+          cachedStyleColor = tc;
+          cachedStyleSeq = ++colorSeq;
+        }
       }
     }
     const now = Date.now();
@@ -1273,72 +1325,64 @@
     });
   });
 
-  // Control Center expand/merge transition hooks (verified on iOS 27 via BlurTune).
-  const ccController = "CCUIMainViewController";
-  const hCCBegin = installHook(ccController, "_beginPresentationAnimated:interactive:", (self, orig, animated, interactive) => {
-    ccPresenting = true;
-    ccGen++;
-    if (interactive === false || interactive === 0) ccProgress = 1.0;
-    else ccProgress = 0.0;
-    if (active && cfg.ccBehavior === "expand") applyCCVisualAll();
-    return orig();
-  });
-
-  const hCCEnd = installHook(ccController, "_endPresentationWithUUID:", (self, orig) => {
+  // Control Center: no per-frame work from here. Before the first frame, make sure the compact copy still hides
+  // the glyphs iOS may have re-shown while it was offscreen; iOS then crossfades and scales it into the expanded bar.
+  const hCCPrep = installHook("CCUIStatusBar", "prepareForPresentation", (self, orig) => {
     const res = orig();
-    ccPresenting = false;
-    ccProgress = 0.0;
-    const g = ++ccGen;
-    applyCCVisualAll();
-    after(0.25, () => {
-      if (g === ccGen) applyCCVisualAll();
-    });
-    return res;
-  });
-
-  function onCCTransition(self, orig, batch, state) {
-    const res = orig();
-    if (!active || cfg.ccBehavior !== "expand" || !ccPresenting) return res;
-    if (state && typeof state !== "number" && responds(state, "clampedPresentationProgress")) {
-      const p = Number(safeCall(state, "clampedPresentationProgress"));
-      if (Number.isFinite(p)) {
-        ccProgress = clamp(p, 0.0, 1.0);
-        applyCCVisualAll();
-      }
+    if (active) {
+      try {
+        syncBarsUnderView(self, 0);
+      } catch (_) {}
     }
     return res;
-  }
+  });
 
-  const hCCStatus = installHook(
-    "CCUIOverlayStatusBarPresentationProvider",
-    "_addBackgroundViewWeightingAnimationToBatch:transitionState:",
-    onCCTransition
-  );
-  const hCCSlide = installHook(
-    "CCUIOverlaySlideUpPresentationProvider",
-    "_addBackgroundViewWeightingAnimationToBatch:transitionState:",
-    onCCTransition
-  );
-  const hasCCHooks = hCCBegin || hCCEnd || hCCStatus || hCCSlide;
+  const hCCBegin = installHook("CCUIMainViewController", "_beginPresentationAnimated:interactive:", (self, orig) => {
+    const res = orig();
+    if (active) {
+      try {
+        reassertCCBars();
+        syncAllBars(false);
+        syncCCRecords();
+      } catch (_) {}
+    }
+    return res;
+  });
+
+  const hCCDismiss = installHook("CCUIMainViewController", "_endDismissalWithUUID:animated:", (self, orig) => {
+    const res = orig();
+    if (active) {
+      try {
+        syncAllBars(false);
+        syncCCRecords();
+      } catch (_) {}
+    }
+    return res;
+  });
+
+  const hasCCHooks = hCCPrep || hCCBegin || hCCDismiss;
+
+  function syncCCRecords() {
+    const list = barRecords.slice();
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].inCC) syncBar(list[i].bar, false);
+    }
+  }
 
   onPrefs(() => {
     cfg = readPrefs();
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
-      barRecords[i].lastCCKey = "";
     }
     syncAllBars(false);
-    applyCCVisualAll();
+    syncCCRecords();
     syncLSGrabber(active && cfg.hideLSGrabber);
   });
 
   onSwitch((on) => {
     active = !!on;
     if (!active) {
-      ccPresenting = false;
-      ccProgress = 0.0;
-      ccGen++;
       for (let i = 0; i < barRecords.length; i++) restoreBarViews(barRecords[i]);
       restoreGrabbers();
       return;
@@ -1347,10 +1391,9 @@
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";
-      barRecords[i].lastCCKey = "";
     }
     syncAllBars(false);
-    applyCCVisualAll();
+    syncCCRecords();
     syncLSGrabber(cfg.hideLSGrabber);
   });
 

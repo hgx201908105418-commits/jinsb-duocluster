@@ -5,13 +5,13 @@
   {
    "id": "com.antigravity.duocluster",
    "name": "DuoCluster",
-   "version": "1.1.0",
+   "version": "1.2.0",
    "author": "Antigravity",
    "description": "将 iPhone Duo 的电量/网络/信号三合一状态栏移植到直板 iPhone（适配 iPhone 17 Pro / iOS 27，支持下拉控制中心展开还原原生、Duo 电量环配色、双卡、5G/LTE 与亮暗自适应）。",
    "section": "Status Bar",
    "only": "bar",
-   "file": "packages/com.antigravity.duocluster-1.1.0.json",
-   "sha256": "54464331f53c9472771aae71e8b953503f744fbafcd2662726a96e5f47e6c4ff",
+   "file": "packages/com.antigravity.duocluster-1.2.0.json",
+   "sha256": "a3088cb2875fbd168c499d13a68e10730d2afb8b33942d6d39a64aee5ac71241",
    "icon": "icons/com.antigravity.duocluster.png"
   }
  ],

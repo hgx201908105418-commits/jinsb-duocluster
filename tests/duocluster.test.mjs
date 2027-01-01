@@ -461,6 +461,8 @@ function createJinsbHarness(opts = {}) {
     CSTeachableMomentsContainerView: makeObj("CSTeachableMomentsContainerViewClass", {}),
     CSControlCenterGrabberView: makeObj("CSControlCenterGrabberViewClass", {}),
     CCUIMainViewController: makeObj("CCUIMainViewControllerClass", {}),
+    CCUIStatusBar: makeObj("CCUIStatusBarClass", {}),
+    STUIStatusBar_Wrapper: makeObj("STUIStatusBar_WrapperClass", {}),
     CCUIOverlayStatusBarPresentationProvider: makeObj("CCUIOverlayStatusBarPresentationProviderClass", {}),
     CCUIOverlaySlideUpPresentationProvider: makeObj("CCUIOverlaySlideUpPresentationProviderClass", {}),
   };
@@ -706,10 +708,12 @@ function createJinsbHarness(opts = {}) {
   }
 
   const ccVC = makeObj("CCUIMainViewController", {});
-  const ccProviders = {
-    CCUIOverlayStatusBarPresentationProvider: makeObj("CCUIOverlayStatusBarPresentationProvider", {}),
-    CCUIOverlaySlideUpPresentationProvider: makeObj("CCUIOverlaySlideUpPresentationProvider", {}),
-  };
+
+  function triggerCCPrepare(ccStatusBar) {
+    const fn = hooks.get("CCUIStatusBar|prepareForPresentation");
+    assert.ok(fn, "CCUIStatusBar prepareForPresentation hook must be installed");
+    fn(wrap(ccStatusBar), () => {});
+  }
 
   function triggerCCBegin(interactive = true) {
     const fn = hooks.get("CCUIMainViewController|_beginPresentationAnimated:interactive:");
@@ -717,19 +721,10 @@ function createJinsbHarness(opts = {}) {
     fn(wrap(ccVC), () => {}, true, interactive);
   }
 
-  function triggerCCProgress(progress, provider = "CCUIOverlayStatusBarPresentationProvider") {
-    const fn = hooks.get(provider + "|_addBackgroundViewWeightingAnimationToBatch:transitionState:");
-    assert.ok(fn, `${provider} weighting hook must be installed`);
-    const st = makeObj("CCUIOverlayTransitionState", {
-      clampedPresentationProgress: () => progress,
-    });
-    fn(wrap(ccProviders[provider] || makeObj(provider, {})), () => {}, null, wrap(st));
-  }
-
-  function triggerCCEnd() {
-    const fn = hooks.get("CCUIMainViewController|_endPresentationWithUUID:");
-    assert.ok(fn, "CC end presentation hook must be installed");
-    fn(wrap(ccVC), () => {});
+  function triggerCCDismiss(animated = true) {
+    const fn = hooks.get("CCUIMainViewController|_endDismissalWithUUID:animated:");
+    assert.ok(fn, "CC end dismissal hook must be installed");
+    fn(wrap(ccVC), () => {}, null, animated);
   }
 
   function fireEveryTicks(count = 1) {
@@ -792,9 +787,9 @@ function createJinsbHarness(opts = {}) {
     triggerLayout,
     triggerFgColor,
     triggerStyleAttrs,
+    triggerCCPrepare,
     triggerCCBegin,
-    triggerCCProgress,
-    triggerCCEnd,
+    triggerCCDismiss,
     fireEveryTicks,
     fireAfterTimers,
     setPrefs,
@@ -1064,79 +1059,125 @@ test("9. Orphan DUO_TAG container is cleaned up and inactive duplicate bar stays
   assert.equal(ccContainer.__props.hidden, true, "inactive status bar must keep DuoCluster hidden");
 });
 
-test("10. Control Center expand mode restores native CC bar and syncs fade+scale animation", () => {
+test("10. Control Center CCUIStatusBar keeps ring on compact-trailing copy for native crossfade, restores expanded bar, and prevents dismissal flash", () => {
   const h = createJinsbHarness();
-  const compactBar = h.makeStatusBar({ battery: 55, wifi: 3, cellularBars: 3 });
+  const white = h.makeColorObj(1, 1, 1, 1);
+  const black = h.makeColorObj(0, 0, 0, 1);
 
-  const ccBar = h.makeStatusBar({ battery: 55, wifi: 3, cellularBars: 3, dualSimView: true, includeStockGlyphs: false });
-  const ccHost = h.makeViewObj("CCUIContentModuleContainerView", { frame: [0, 0, 402, 874] });
-  ccHost.__methods["addSubview:"](ccBar.bar);
-  const leftSim = h.makeViewObj("STUIStatusBarDualCellularSignalView", { frame: [24, 21, 20, 14] });
-  const rightWifi = h.makeViewObj("STUIStatusBarWifiSignalView", { frame: [324, 21, 16, 13] });
-  const rightBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [344, 21, 27, 13] });
-  ccBar.fg.__methods["addSubview:"](leftSim);
-  ccBar.fg.__methods["addSubview:"](rightWifi);
-  ccBar.fg.__methods["addSubview:"](rightBatt);
+  const mainBar = h.makeStatusBar({ battery: 55, fgColor: black, dualSimView: true });
 
-  h.state.bars.push(compactBar.bar, ccBar.bar);
+  const compactTrailingBar = h.makeStatusBar({
+    hasWindow: false,
+    battery: 55,
+    fgColor: black,
+    dualSimView: true,
+    includeStockGlyphs: false,
+  });
+  compactTrailingBar.bar.__methods["setFrame:"]([0, 0, 303, 54]);
+  compactTrailingBar.fg.__methods["setFrame:"]([0, 0, 303, 54]);
+  const cSim = h.makeViewObj("STUIStatusBarDualCellularSignalView", { frame: [219, 21, 20, 14] });
+  const cWifi = h.makeViewObj("STUIStatusBarWifiSignalView", { frame: [241, 21, 16, 13] });
+  const cBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [261, 21, 27, 13] });
+  compactTrailingBar.fg.__methods["addSubview:"](cSim);
+  compactTrailingBar.fg.__methods["addSubview:"](cWifi);
+  compactTrailingBar.fg.__methods["addSubview:"](cBatt);
+  const compactWrapper = h.makeViewObj(
+    "STUIStatusBar_Wrapper",
+    { frame: [83, 0, 303, 54] },
+    { statusBar: () => compactTrailingBar.bar, mode: () => 0 }
+  );
+  compactWrapper.__methods["addSubview:"](compactTrailingBar.bar);
+
+  const expandedBar = h.makeStatusBar({
+    hasWindow: false,
+    battery: 55,
+    fgColor: white,
+    dualSimView: true,
+    includeStockGlyphs: false,
+  });
+  expandedBar.bar.__methods["setFrame:"]([0, 0, 354, 54]);
+  expandedBar.fg.__methods["setFrame:"]([0, 0, 354, 54]);
+  const leftSim = h.makeViewObj("STUIStatusBarDualCellularSignalView", { frame: [0, 21, 20, 14] });
+  const carrier = h.makeViewObj("STUIStatusBarStringView", {
+    frame: [24, 19, 48, 15],
+    text: "中国电信",
+    textColor: white,
+  });
+  const rightWifi = h.makeViewObj("STUIStatusBarWifiSignalView", { frame: [296, 21, 16, 13] });
+  const rightBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [316, 21, 27, 13] });
+  expandedBar.fg.__methods["addSubview:"](leftSim);
+  expandedBar.fg.__methods["addSubview:"](carrier);
+  expandedBar.fg.__methods["addSubview:"](rightWifi);
+  expandedBar.fg.__methods["addSubview:"](rightBatt);
+  const expandedWrapper = h.makeViewObj(
+    "STUIStatusBar_Wrapper",
+    { frame: [24, 0, 354, 54] },
+    { statusBar: () => expandedBar.bar, mode: () => 1 }
+  );
+  expandedWrapper.__methods["addSubview:"](expandedBar.bar);
+
+  const ccStatusBar = h.makeViewObj(
+    "CCUIStatusBar",
+    { frame: [0, 0, 402, 54] },
+    { expandedStatusBar: () => expandedWrapper }
+  );
+  ccStatusBar.__methods["addSubview:"](compactWrapper);
+  ccStatusBar.__methods["addSubview:"](expandedWrapper);
+
+  // Only mainBar is in SpringBoard windows at startup (CC window is hidden/offscreen)
+  h.state.bars.push(mainBar.bar);
   h.start();
 
   assert.equal(h.errors.length, 0);
   assert.ok(h.logs.some((l) => l.includes("cc")), "startup log should report CC hooks installed");
 
-  // Expanded CC bar leaves native glyphs visible and hides DuoCluster container
+  // 1) prepareForPresentation discovers compactTrailingBar, hides its 3 stock glyphs, and aligns ring with mainBar
+  h.triggerCCPrepare(ccStatusBar);
+  h.triggerCCBegin(true);
+
+  assert.equal(cSim.__props.hidden, true);
+  assert.equal(cWifi.__props.hidden, true);
+  assert.equal(cBatt.__props.hidden, true);
+
+  const compactContainer = h.getContainer(compactTrailingBar.fg);
+  const mainContainer = h.getContainer(mainBar.fg);
+  assert.ok(compactContainer, "compact-trailing CC bar must host DuoCluster");
+  assert.equal(compactContainer.__props.hidden, false);
+  const [cfx, , cfw] = compactContainer.__props.frame;
+  const [mfx, , mfw] = mainContainer.__props.frame;
+  const compactScreenCX = 83 + cfx + cfw / 2;
+  const mainScreenCX = mfx + mfw / 2;
+  assert.ok(
+    Math.abs(compactScreenCX - mainScreenCX) <= 1.0,
+    `compact screen CX (${compactScreenCX}) must match main CX (${mainScreenCX})`
+  );
+
+  // 2) expandedBar leaves all native glyphs visible and keeps any DuoCluster container hidden
   assert.equal(leftSim.__props.hidden, false);
+  assert.equal(carrier.__props.hidden, false);
   assert.equal(rightWifi.__props.hidden, false);
   assert.equal(rightBatt.__props.hidden, false);
-  const ccContainer = h.getContainer(ccBar.fg);
-  assert.ok(!ccContainer || ccContainer.__props.hidden === true, "CC bar must not display DuoCluster in expand mode");
+  const expandedContainer = h.getContainer(expandedBar.fg);
+  assert.ok(!expandedContainer || expandedContainer.__props.hidden === true, "expanded CC bar must stay stock");
 
-  const c = h.getContainer(compactBar.fg);
-  assert.ok(c);
-  assert.equal(c.__props.alpha, 1);
-  assert.deepEqual(c.__props.transform, [1, 0, 0, 1, 0, 0]);
+  // 3) Style updates from expandedBar's white carrier label must NOT poison mainBar or compactTrailingBar black tint
+  h.triggerStyleAttrs(carrier, white);
+  h.fireAfterTimers();
+  assert.equal(h.rgbHex(h.getLayers(mainContainer).dotActive.__props.fillColor), "#000000");
+  assert.equal(h.rgbHex(h.getLayers(compactContainer).dotActive.__props.fillColor), "#000000");
 
-  // Interactive pull-down sequence
+  // 4) Pre-flight re-hides stock glyph and syncs battery on compactTrailingBar before frame 1
+  mainBar.dataState.battery = 42;
+  compactTrailingBar.dataState.battery = 42;
+  cWifi.__methods["setHidden:"](false);
   h.triggerCCBegin(true);
-  assert.equal(c.__props.alpha, 1);
-  assert.deepEqual(c.__props.transform, [1, 0, 0, 1, 0, 0]);
+  assert.equal(cWifi.__props.hidden, true, "reassert/sync on begin must re-hide compact stock glyph");
+  assert.equal(h.getLabels(compactContainer).pct.__props.text, "42");
 
-  h.triggerCCProgress(0);
-  assert.equal(c.__props.alpha, 1);
-  assert.deepEqual(c.__props.transform, [1, 0, 0, 1, 0, 0]);
-
-  h.triggerCCProgress(0.25);
-  assert.ok(Math.abs(c.__props.alpha - 0.4) < 0.005, `expected alpha ~0.4, got ${c.__props.alpha}`);
-  assert.ok(Math.abs(c.__props.transform[0] - 1.096) < 0.005, `expected scale ~1.096, got ${c.__props.transform[0]}`);
-  assert.ok(Math.abs(c.__props.transform[3] - 1.096) < 0.005);
-
-  h.triggerCCProgress(0.5);
-  assert.equal(c.__props.alpha, 0);
-  assert.equal(c.__props.transform[0], 1.16);
-  assert.equal(c.__props.transform[3], 1.16);
-
-  h.triggerCCProgress(1.0);
-  assert.equal(c.__props.alpha, 0);
-  assert.equal(c.__props.transform[0], 1.16);
-
-  // Close CC restores compact cluster cleanly
-  h.triggerCCEnd();
-  assert.equal(c.__props.alpha, 1);
-  assert.deepEqual([...c.__props.transform], [1, 0, 0, 1, 0, 0]);
-
-  // Non-interactive begin jumps to expanded state and SlideUp provider works when interactive
-  h.triggerCCBegin(false);
-  assert.equal(c.__props.alpha, 0);
-  assert.equal(c.__props.transform[0], 1.16);
-  h.triggerCCEnd();
-  assert.equal(c.__props.alpha, 1);
-  assert.deepEqual([...c.__props.transform], [1, 0, 0, 1, 0, 0]);
-
-  h.triggerCCBegin(true);
-  h.triggerCCProgress(0.25, "CCUIOverlaySlideUpPresentationProvider");
-  assert.ok(Math.abs(c.__props.alpha - 0.4) < 0.005);
-  h.triggerCCEnd();
-  assert.equal(c.__props.alpha, 1);
+  // 5) Dismissal immediately re-hides any re-shown stock glyph on mainBar (zero post-dismissal flash)
+  mainBar.stockViews[1].__methods["setHidden:"](false);
+  h.triggerCCDismiss(true);
+  assert.equal(mainBar.stockViews[1].__props.hidden, true, "dismissal must immediately restore DuoCluster over mainBar");
 });
 
 test("11. Control Center keep-right mode preserves left dual-SIM glyphs and keeps ring on right", () => {
