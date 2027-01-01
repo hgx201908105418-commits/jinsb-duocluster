@@ -75,10 +75,14 @@ function createJinsbHarness(opts = {}) {
   }
 
   function defaultMethods(obj) {
+    const eq = (other) => {
+      const same = !!(other && other.__oid === obj.__oid);
+      return opts.numericBool ? (same ? 1 : 0) : same;
+    };
     return {
       class: () => makeClassObj(obj.__class),
-      isEqual_: (other) => other && other.__oid === obj.__oid,
-      "isEqual:": (other) => other && other.__oid === obj.__oid,
+      isEqual_: eq,
+      "isEqual:": eq,
       respondsToSelector_: (sel) => hasMethod(obj, sel),
       "respondsToSelector:": (sel) => hasMethod(obj, sel),
       description: () => `<${obj.__class}: ${obj.__oid}>`,
@@ -493,12 +497,14 @@ function createJinsbHarness(opts = {}) {
     prefs: Object.fromEntries(PKG_JSON.prefs.filter((r) => r.key).map((r) => [r.key, r.default])),
     lowPower: opts.lowPower || false,
     bars: [],
+    modernBars: [],
     teachableContainers: [],
     grabberViews: [],
   };
 
   const allViewsByClass = {
     STUIStatusBar: () => state.bars,
+    UIStatusBar_Modern: () => state.modernBars,
     CSTeachableMomentsContainerView: () => state.teachableContainers,
     CSControlCenterGrabberView: () => state.grabberViews,
   };
@@ -1561,6 +1567,72 @@ test("16. CC state self-heals via SBControlCenterController.isVisible / viewDidD
     "CC hook diagnostic log must include hook name, cc state, and per-bar showRing"
   );
 });
+
+test("17. Numeric ObjC BOOL isEqual:(1/0), UIStatusBar_Modern Home discovery, orphan recovery, and per-bar audit logs", () => {
+  const h = createJinsbHarness({ numericBool: true });
+  const black = h.makeColorObj(0, 0, 0, 1);
+
+  // Lock Screen bar returned directly by views("STUIStatusBar") inside SBCoverSheetWindow
+  const lockWin = h.makeViewObj("SBCoverSheetWindow", { frame: [0, 0, 402, 874] });
+  const lockBar = h.makeStatusBar({ battery: 90, dualSimView: true });
+  lockBar.bar.__props.window = lockWin;
+  h.state.bars.push(lockBar.bar);
+
+  // Home Screen bar ONLY exposed via UIStatusBar_Modern wrapper AND carrying an orphan DUO_TAG with pre-hidden glyphs
+  const homeWin = h.makeViewObj("UIStatusBarWindow", { frame: [0, 0, 402, 874] });
+  const homeBar = h.makeStatusBar({ battery: 90, dualSimView: true });
+  homeBar.bar.__props.window = homeWin;
+  const orphan = h.makeViewObj("UIView", { frame: [340, 15, 26, 26], tag: 0x44554f31 });
+  homeBar.fg.__methods["addSubview:"](orphan);
+  for (const sv of homeBar.stockViews) sv.__methods["setHidden:"](true);
+
+  const modernWrapper = h.makeViewObj(
+    "UIStatusBar_Modern",
+    { frame: [0, 0, 402, 54], window: homeWin },
+    { statusBar: () => homeBar.bar }
+  );
+  h.state.modernBars.push(modernWrapper);
+
+  h.start();
+
+  // Both Lock Screen and Home Screen bars must show DuoCluster ring and keep native glyphs hidden
+  const cLock = h.getContainer(lockBar.fg);
+  const cHome = h.getContainer(homeBar.fg);
+  assert.ok(cLock && !cLock.__props.hidden, "Lock Screen ring must be visible");
+  assert.ok(cHome && !cHome.__props.hidden, "Home Screen ring must be visible via UIStatusBar_Modern + orphan recovery");
+  assert.ok(homeBar.stockViews.every((v) => v.__props.hidden === true), "Home Screen stock glyphs must stay hidden");
+
+  // Repeated setForegroundColor: with numeric isEqual:(1/0) must NOT spawn duplicate bar=3,4... or rebuild container
+  h.triggerFgColor(homeBar.bar, black);
+  h.fireAfterTimers();
+  h.triggerFgColor(homeBar.bar, black);
+  h.fireAfterTimers();
+  assert.equal(h.getContainer(homeBar.fg), cHome, "container must NOT be rebuilt when isEqual: returns numeric 1");
+  assert.equal(
+    h.logs.some((l) => /bar=3\b/.test(l)),
+    false,
+    "must not create duplicate bar=3 for existing Home Screen STUIStatusBar"
+  );
+
+  // Per-bar audit logs must list both Lock Screen (isLockScreen=true) and Home Screen (isLockScreen=false)
+  assert.ok(
+    h.logs.some((l) =>
+      /bar=1 \| isLockScreen=true \| isCCBar=false \| isCCActive=false \| nativeHidden=true\(3\) \| ringHidden=false \| win=SBCoverSheetWindow \| reason=startup/.test(
+        l
+      )
+    ),
+    "audit log must classify Lock Screen bar accurately"
+  );
+  assert.ok(
+    h.logs.some((l) =>
+      /bar=2 \| isLockScreen=false \| isCCBar=false \| isCCActive=false \| nativeHidden=true\(3\) \| ringHidden=false \| win=UIStatusBarWindow \| reason=startup/.test(
+        l
+      )
+    ),
+    "audit log must classify Home Screen bar accurately"
+  );
+});
+
 
 
 

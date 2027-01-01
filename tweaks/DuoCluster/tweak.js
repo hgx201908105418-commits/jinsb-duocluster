@@ -1,4 +1,4 @@
-// DuoCluster 1.6.2 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.3 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.2";
+  const VERSION = "1.6.3";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -607,11 +607,16 @@
   // ---------------- Widget Construction & Rendering ----------------
   function removeOrphanContainers(host) {
     const subs = safeCall(host, "subviews");
-    if (!subs || !subs.length) return;
+    if (!subs || !subs.length) return false;
+    let removed = false;
     for (let i = 0; i < subs.length; i++) {
       const v = subs[i];
-      if (safeCall(v, "tag") === DUO_TAG) safeCall(v, "removeFromSuperview");
+      if (safeCall(v, "tag") === DUO_TAG) {
+        safeCall(v, "removeFromSuperview");
+        removed = true;
+      }
     }
+    return removed;
   }
 
   function createShapeLayer(parentLayer, isStroke) {
@@ -638,7 +643,7 @@
   }
 
   function createWidget(host) {
-    removeOrphanContainers(host);
+    const hadOrphan = removeOrphanContainers(host);
     const container = safeCall(safeClass("UIView"), "new");
     safeCall(container, "setTag:", DUO_TAG);
     safeCall(container, "setOpaque:", false);
@@ -666,7 +671,7 @@
       pct: createLabel(container),
       net: createLabel(container),
     };
-    return { container, layers, labels };
+    return { container, layers, labels, hadOrphan };
   }
 
   function renderWidget(rec, state, tint, sz) {
@@ -900,17 +905,28 @@
     return cn.indexOf("CCUI") === 0 || cn.indexOf("ControlCenter") >= 0;
   }
 
+  function isLockClassName(cn) {
+    return (
+      cn.indexOf("CoverSheet") >= 0 ||
+      cn.indexOf("CSCoverSheet") >= 0 ||
+      cn.indexOf("LockScreen") >= 0 ||
+      cn.indexOf("SBLock") === 0
+    );
+  }
+
   // Control Center's CCUIStatusBar owns two STUIStatusBars: a compact-trailing copy that sits exactly where the
   // SpringBoard bar is (alpha = 1 - progress, plus a scale transform) and an expanded one (mode 1, fades in).
   // iOS morphs between them in-process at full frame rate. So the ring belongs on the compact copy, and only the
   // expanded bar is handed back to the system — then the native crossfade carries the ring into the stock bar.
   function classifyBar(bar) {
-    const out = { inCC: false, expanded: false, definitive: false, settled: false };
+    const out = { inCC: false, expanded: false, isLock: false, definitive: false, settled: false };
     const chain = [bar];
     let cur = safeCall(bar, "superview");
-    for (let i = 0; i < 10 && cur; i++) {
+    for (let i = 0; i < 12 && cur; i++) {
       chain.push(cur);
-      if (isCCClassName(getClassName(cur))) out.inCC = true;
+      const cn = getClassName(cur);
+      if (isCCClassName(cn)) out.inCC = true;
+      if (isLockClassName(cn)) out.isLock = true;
       if (responds(cur, "expandedStatusBar")) {
         const exp = safeCall(cur, "expandedStatusBar");
         if (exp) {
@@ -925,7 +941,11 @@
       cur = safeCall(cur, "superview");
     }
     const win = safeCall(bar, "window");
-    if (win && isCCClassName(getClassName(win))) out.inCC = true;
+    if (win) {
+      const winCn = getClassName(win);
+      if (isCCClassName(winCn)) out.inCC = true;
+      if (isLockClassName(winCn)) out.isLock = true;
+    }
     if (out.inCC) {
       let m = responds(bar, "mode") ? Number(safeCall(bar, "mode")) : NaN;
       if (!Number.isFinite(m) && chain.length > 1 && responds(chain[1], "mode")) {
@@ -945,13 +965,13 @@
   function syncBarsUnderView(root, depth) {
     if (!root || depth > 4) return;
     if (getClassName(root) === "STUIStatusBar") {
-      syncBar(root, false, false);
+      syncBar(root, false, false, "cc_sub");
       return;
     }
     if (responds(root, "statusBar")) {
       const sb = safeCall(root, "statusBar");
       if (sb && getClassName(sb) === "STUIStatusBar") {
-        syncBar(sb, false, false);
+        syncBar(sb, false, false, "cc_sub");
         return;
       }
     }
@@ -1027,17 +1047,21 @@
         if (active) {
           const isHid = !!safeCall(sub, "isHidden");
           const alpha = Number(safeCall(sub, "alpha"));
-          const wasVisible = (!isHid && (!Number.isFinite(alpha) || alpha > 0.02)) || mine;
+          const hasRealBox = !!(r && r[2] > 1.0 && r[3] > 1.0);
+          const wasVisible =
+            (!isHid && (!Number.isFinite(alpha) || alpha > 0.02)) ||
+            mine ||
+            (rec.hadOrphan && known && hasRealBox);
           if (wasVisible && r) {
             ctx.anyVisible = true;
             ctx.cluster = unionRect(ctx.cluster, r);
             if (cn.indexOf("BatteryView") >= 0 && r[3] > 1.0) {
               if (!ctx.battRect || r[3] < ctx.battRect[3]) ctx.battRect = r;
             }
-          }
-          if (!mine) {
-            rec.hiddenViews.push(sub);
-            registerGone(sub, "setHidden:", 0);
+            if (!mine) {
+              rec.hiddenViews.push(sub);
+              registerGone(sub, "setHidden:", 0);
+            }
           }
         }
       }
@@ -1128,12 +1152,64 @@
     }
   }
 
+  function inspectNativeHidden(rec) {
+    const n = rec.hiddenViews ? rec.hiddenViews.length : 0;
+    if (n === 0) return "false(0)";
+    let hidCount = 0;
+    for (let i = 0; i < n; i++) {
+      if (safeCall(rec.hiddenViews[i], "isHidden")) hidCount++;
+    }
+    if (hidCount === n) return "true(" + n + ")";
+    if (hidCount === 0) return "false(" + n + ")";
+    return hidCount + "/" + n;
+  }
+
+  function logBarAudit(rec, reason, force) {
+    if (!rec) return;
+    const win = safeCall(rec.bar, "window");
+    const winCn = win ? getClassName(win) : "nil";
+    if (winCn !== "nil" && isLockClassName(winCn)) rec.isLock = true;
+    const ccTag = rec.expanded ? "true(E)" : rec.inCC ? "true(C)" : "false";
+    const natHid = inspectNativeHidden(rec);
+    const ringHid = !rec.container ? "noContainer" : String(!!safeCall(rec.container, "isHidden"));
+    const sig = [rec.isLock ? 1 : 0, ccTag, ccActive ? 1 : 0, natHid, ringHid, winCn].join("|");
+    if (!force && rec.lastAuditSig === sig) return;
+    rec.lastAuditSig = sig;
+    try {
+      log(
+        LOG_PREFIX +
+          "bar=" +
+          rec.id +
+          " | isLockScreen=" +
+          !!rec.isLock +
+          " | isCCBar=" +
+          ccTag +
+          " | isCCActive=" +
+          !!ccActive +
+          " | nativeHidden=" +
+          natHid +
+          " | ringHidden=" +
+          ringHid +
+          " | win=" +
+          winCn +
+          " | reason=" +
+          (reason || "sync")
+      );
+    } catch (_) {}
+  }
+
+  function logAllBarsAudit(reason, force) {
+    for (let i = 0; i < barRecords.length; i++) {
+      logBarAudit(barRecords[i], reason, !!force);
+    }
+  }
+
   function logCCEvent(hookName) {
     try {
       const parts = [];
       for (let i = 0; i < barRecords.length; i++) {
         const rec = barRecords[i];
-        parts.push(rec.id + ":" + (rec.lastShown ? 1 : 0) + (rec.expanded ? "E" : rec.inCC ? "C" : ""));
+        parts.push(rec.id + ":" + (rec.lastShown ? 1 : 0) + (rec.expanded ? "E" : rec.inCC ? "C" : rec.isLock ? "L" : "H"));
       }
       log(
         LOG_PREFIX +
@@ -1155,6 +1231,7 @@
     const g = ++stateGen;
     applyVisibilityAll(hookName);
     logCCEvent(hookName);
+    logAllBarsAudit(hookName, false);
     if (!target) {
       scheduleGlobalSync();
     } else if (changed) {
@@ -1198,6 +1275,15 @@
     return null;
   }
 
+  function findRecordByHost(host, skipRec) {
+    if (!host) return null;
+    for (let i = 0; i < barRecords.length; i++) {
+      const r = barRecords[i];
+      if (r !== skipRec && r.host && equalObj(r.host, host)) return r;
+    }
+    return null;
+  }
+
   function getOrCreateRecord(bar) {
     const existing = findRecordForBar(bar);
     if (existing) return existing;
@@ -1219,8 +1305,11 @@
       roleFinal: false,
       inCC: false,
       expanded: false,
+      isLock: false,
+      hadOrphan: false,
       hasContent: false,
       lastShown: null,
+      lastAuditSig: "",
       windowless: 0,
       inLayout: false,
     };
@@ -1238,7 +1327,7 @@
 
   function syncBar(bar, fromTimer, forceFullScan, reason) {
     if (!bar) return;
-    const rec = getOrCreateRecord(bar);
+    let rec = getOrCreateRecord(bar);
     if (rec.inLayout) return;
     rec.inLayout = true;
 
@@ -1252,11 +1341,13 @@
         const role = classifyBar(bar);
         rec.inCC = role.inCC;
         rec.expanded = role.expanded;
+        rec.isLock = role.isLock;
         rec.roleFinal = role.definitive;
         rec.classified = role.definitive || role.settled;
       }
       if (rec.expanded && cfg.ccBehavior === "expand") {
         restoreBarViews(rec, "cc_expanded_bar");
+        logBarAudit(rec, reason || "cc_expanded_bar", false);
         return;
       }
 
@@ -1278,6 +1369,7 @@
           if (!hasWindow && !rec.inCC) {
             if (fromTimer) rec.windowless++;
             applyVisibility(rec, computeShowRing(rec), reason || "fast_windowless");
+            logBarAudit(rec, reason || "fast_windowless", false);
             return;
           }
           rec.windowless = 0;
@@ -1288,11 +1380,24 @@
             const tint = resolveTint(bar, null, null, null, rec);
             renderWidget(rec, state, tint, rec.lastSize);
           }
+          logBarAudit(rec, reason || "fast_sync", false);
           return;
         }
       }
 
       const host = (responds(bar, "foregroundView") ? safeCall(bar, "foregroundView") : null) || bar;
+      if (!rec.host) {
+        const dupOwner = findRecordByHost(host, rec);
+        if (dupOwner && !dupOwner.inLayout) {
+          const idx = barRecords.indexOf(rec);
+          if (idx >= 0) barRecords.splice(idx, 1);
+          rec.inLayout = false;
+          dupOwner.bar = bar;
+          if (rec.styleColor) dupOwner.styleColor = rec.styleColor;
+          rec = dupOwner;
+          rec.inLayout = true;
+        }
+      }
       if (!rec.container || !equalObj(rec.host, host)) {
         if (rec.container) {
           safeCall(rec.container, "removeFromSuperview");
@@ -1303,6 +1408,7 @@
         rec.container = w.container;
         rec.layers = w.layers;
         rec.labels = w.labels;
+        rec.hadOrphan = !!(rec.hadOrphan || w.hadOrphan);
         rec.lastRenderKey = "";
         rec.lastFrameKey = "";
         rec.lastSize = 0;
@@ -1350,6 +1456,7 @@
         cellLabelView: null,
       };
       walkHost(host, host, rec, hostOffsetX, leftEdgeX, rightEdgeX, ctx, 0);
+      if (ctx.anyVisible) rec.hadOrphan = false;
       rec.cellLabelView = ctx.cellLabelView;
       const postSubs = safeCall(host, "subviews");
       rec.lastSubCount = postSubs ? postSubs.length : -1;
@@ -1360,6 +1467,7 @@
         rec.classified = true;
         if (cfg.ccBehavior === "expand") {
           restoreBarViews(rec, "cc_expanded_fallback");
+          logBarAudit(rec, "cc_expanded_fallback", false);
           return;
         }
       }
@@ -1369,11 +1477,13 @@
       if (!ctx.anyVisible) {
         applyVisibility(rec, false, "no_glyphs");
         if (fromTimer) rec.windowless = hasWindow ? 0 : rec.windowless + 1;
+        logBarAudit(rec, "no_glyphs", false);
         return;
       }
       if (!hasWindow && !rec.inCC) {
         if (fromTimer) rec.windowless++;
         applyVisibility(rec, computeShowRing(rec), "windowless");
+        logBarAudit(rec, "windowless", false);
         return;
       }
       rec.windowless = 0;
@@ -1409,6 +1519,7 @@
         safeCall(host, "bringSubviewToFront:", rec.container);
         renderWidget(rec, state, tint, sz);
       }
+      logBarAudit(rec, reason || "full_sync", false);
     } catch (e) {
       logOnce("syncErr", "syncBar failed: " + String(e).slice(0, 180));
     } finally {
@@ -1416,12 +1527,64 @@
     }
   }
 
+  function collectStatusBarsInTree(root, out, depth) {
+    if (!root || depth > 5) return;
+    const cn = getClassName(root);
+    if (cn === "STUIStatusBar" || (cn.indexOf("STUIStatusBar") === 0 && responds(root, "foregroundView"))) {
+      if (!containsObj(out, root)) out.push(root);
+      return;
+    }
+    if (responds(root, "statusBar")) {
+      const sb = safeCall(root, "statusBar");
+      if (sb) collectStatusBarsInTree(sb, out, depth + 1);
+    }
+    const subs = safeCall(root, "subviews");
+    if (!subs || !subs.length) return;
+    for (let i = 0; i < subs.length; i++) {
+      collectStatusBarsInTree(subs[i], out, depth + 1);
+    }
+  }
+
+  function discoverStatusBars() {
+    const out = [];
+    try {
+      const direct = views("STUIStatusBar") || [];
+      for (let i = 0; i < direct.length; i++) {
+        if (direct[i] && !containsObj(out, direct[i])) out.push(direct[i]);
+      }
+    } catch (_) {}
+    try {
+      const modern = views("UIStatusBar_Modern") || [];
+      for (let i = 0; i < modern.length; i++) {
+        collectStatusBarsInTree(modern[i], out, 0);
+      }
+    } catch (_) {}
+    try {
+      const UIApplication = safeClass("UIApplication");
+      const app =
+        UIApplication && responds(UIApplication, "sharedApplication")
+          ? safeCall(UIApplication, "sharedApplication")
+          : null;
+      if (app) {
+        if (responds(app, "statusBar")) collectStatusBarsInTree(safeCall(app, "statusBar"), out, 0);
+        if (responds(app, "statusBarWindow")) collectStatusBarsInTree(safeCall(app, "statusBarWindow"), out, 0);
+      }
+    } catch (_) {}
+    return out;
+  }
+
   function syncAllBars(fromTimer, discoverWindows, forceFullScan, reason) {
     if (discoverWindows || barRecords.length === 0) {
-      try {
-        const list = views("STUIStatusBar") || [];
-        for (let i = 0; i < list.length; i++) syncBar(list[i], fromTimer, !!forceFullScan, reason);
-      } catch (_) {}
+      const discovered = discoverStatusBars();
+      for (let i = 0; i < discovered.length; i++) {
+        syncBar(discovered[i], fromTimer, !!forceFullScan, reason);
+      }
+      const existing = barRecords.slice();
+      for (let i = 0; i < existing.length; i++) {
+        if (!containsObj(discovered, existing[i].bar)) {
+          syncBar(existing[i].bar, fromTimer, !!forceFullScan, reason);
+        }
+      }
     } else {
       const list = barRecords.slice();
       for (let i = 0; i < list.length; i++) syncBar(list[i].bar, fromTimer, !!forceFullScan, reason);
@@ -1455,6 +1618,10 @@
       }
       barRecords = kept;
     }
+
+    const forceAudit =
+      reason === "startup" || reason === "global_flush" || reason === "prefs" || reason === "switch_on";
+    logAllBarsAudit(reason || "sync_all", forceAudit);
   }
 
   // ---------------- Lock Screen CC Grabber ----------------
@@ -1547,7 +1714,7 @@
         syncBar(item.bar, false, false, item.clearStyle ? "style_attr" : "data_update");
       }
       if (doGlobal) {
-        syncAllBars(false, false, false, "global_flush");
+        syncAllBars(false, true, true, "global_flush");
       }
     });
   }
@@ -1711,7 +1878,7 @@
     reconcileCCActive("timer_cc_reconcile");
     timerTick++;
     const discover = barRecords.length === 0 || timerTick % 3 === 0;
-    syncAllBars(true, discover, false, "timer");
+    syncAllBars(true, discover, discover, discover ? "timer_discover" : "timer");
     if (cfg.hideLSGrabber && (hiddenGrabbers.length === 0 || timerTick % 3 === 0)) {
       syncLSGrabber(true);
     }
