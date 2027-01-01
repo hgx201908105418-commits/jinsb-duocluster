@@ -478,6 +478,16 @@ function createJinsbHarness(opts = {}) {
     }),
     CCUIStatusBar: makeObj("CCUIStatusBarClass", {}),
     STUIStatusBar_Wrapper: makeObj("STUIStatusBar_WrapperClass", {}),
+    UIApplication: makeObj("UIApplicationClass", {
+      sharedApplication: () =>
+        makeObj("UIApplication", {
+          windows: () => [],
+          connectedScenes: () => [makeObj("UIWindowScene", { windows: () => state.sceneWindows })],
+        }),
+    }),
+    UIWindow: makeObj("UIWindowClass", {
+      "allWindowsIncludingInternalWindows:onlyVisibleWindows:": () => state.allWindows,
+    }),
     CCUIOverlayStatusBarPresentationProvider: makeObj("CCUIOverlayStatusBarPresentationProviderClass", {}),
     CCUIOverlaySlideUpPresentationProvider: makeObj("CCUIOverlaySlideUpPresentationProviderClass", {}),
   };
@@ -498,6 +508,8 @@ function createJinsbHarness(opts = {}) {
     lowPower: opts.lowPower || false,
     bars: [],
     modernBars: [],
+    sceneWindows: [],
+    allWindows: [],
     teachableContainers: [],
     grabberViews: [],
   };
@@ -1814,6 +1826,49 @@ test("19. Non-CC bars stay showRing=1 across CC open/close (no flash / no stuck-
   assert.equal(cTemp.__props.hidden, false, "dropping detached bar after 6 ticks must NEVER write showRing=0");
   assert.ok(tempBar.stockViews.every((v) => v.__props.hidden === true), "stock views of dropped bar must stay hidden");
 });
+
+test("20. Discovers deeply nested SBHomeScreenWindow status bar via connectedScenes and clears isCCBar latch when pooled bar moves from CC to Home", () => {
+  const h = createJinsbHarness({ numericBool: true });
+
+  // 1) Deeply nested SBHomeScreenWindow bar (depth 7) ONLY reachable via UIApplication.connectedScenes (not in views("STUIStatusBar"))
+  const homeWin = h.makeViewObj("SBHomeScreenWindow", { frame: [0, 0, 402, 874] });
+  let cur = homeWin;
+  for (let d = 0; d < 6; d++) {
+    const layer = h.makeViewObj("UIView", { frame: [0, 0, 402, 874] });
+    cur.__methods["addSubview:"](layer);
+    cur = layer;
+  }
+  const deepHomeBar = h.makeStatusBar({ battery: 90, dualSimView: true });
+  deepHomeBar.bar.__props.window = homeWin;
+  cur.__methods["addSubview:"](deepHomeBar.bar);
+  h.state.sceneWindows.push(homeWin);
+
+  // 2) Pooled STUIStatusBar that starts in SBControlCenterWindow (isCCBar=true, skipped) and is later reused on SBHomeScreenWindow
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
+  const pooledBar = h.makeStatusBar({ battery: 90, dualSimView: true });
+  pooledBar.bar.__props.window = ccWin;
+  h.state.bars.push(pooledBar.bar);
+
+  h.start();
+
+  // Deeply nested Home bar discovered via connectedScenes must immediately render ring & hide stock glyphs!
+  const cDeep = h.getContainer(deepHomeBar.fg);
+  assert.ok(cDeep && cDeep.__props.hidden === false, "deep SBHomeScreenWindow bar must be discovered via connectedScenes and show ring");
+  assert.ok(deepHomeBar.stockViews.every((v) => v.__props.hidden === true), "deep Home bar stock glyphs must be hidden");
+
+  // While pooledBar is in SBControlCenterWindow, it must be skipped (isCCBar=true)
+  assert.ok(!h.getContainer(pooledBar.fg), "pooled bar in SBControlCenterWindow must be skipped");
+  assert.ok(pooledBar.stockViews.every((v) => v.__props.hidden === false));
+
+  // Now SBStatusBarReusePool moves pooledBar into SBHomeScreenWindow -> CC latch must clear and ring must mount!
+  pooledBar.bar.__props.window = homeWin;
+  h.triggerMoveToWindow(pooledBar.bar);
+  h.fireAfterTimers();
+  const cPooled = h.getContainer(pooledBar.fg);
+  assert.ok(cPooled && cPooled.__props.hidden === false, "pooled bar moved from CC to SBHomeScreenWindow must clear CC latch and show ring");
+  assert.ok(pooledBar.stockViews.every((v) => v.__props.hidden === true), "reused Home bar stock glyphs must be hidden");
+});
+
 
 
 

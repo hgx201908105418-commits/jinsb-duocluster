@@ -1,4 +1,4 @@
-// DuoCluster 1.6.6 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.7 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
@@ -6,6 +6,7 @@
 //   - All hooks defer heavy work asynchronously via after() with generation guard (stateGen)
 //   - Non-CC bars (SBStatusBarWindow / Home / Lock / Switcher) stay showRing=1 across CC open/close
 //   - CC internal bars (SBControlCenterWindow / isCCBar=true) are strictly skipped (cc_bar_skip)
+//   - Multi-scene window discovery (connectedScenes + allWindowsIncludingInternalWindows) & CC->Home reuse reset
 //   - Caps detached win=nil pool records by dropping references only (never writing showRing=0)
 //   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
 //   - Screen-absolute right-ear anchor via UIScreen.mainScreen.bounds.width
@@ -19,7 +20,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.6";
+  const VERSION = "1.6.7";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -1221,7 +1222,13 @@
     const ccTag = rec.isCCBar || rec.inCC ? (rec.expanded ? "true(E)" : "true(C)") : rec.expanded ? "true(E)" : "false";
     const natHid = inspectNativeHidden(rec);
     const ringHid = !rec.container ? "noContainer" : String(!!safeCall(rec.container, "isHidden"));
-    const sig = [rec.isLock ? 1 : 0, ccTag, ccActive ? 1 : 0, natHid, ringHid, winCn].join("|");
+    const barVis =
+      win && !safeCall(win, "isHidden") && !safeCall(rec.bar, "isHidden")
+        ? Number(safeCall(rec.bar, "alpha")) > 0.01 && Number(safeCall(win, "alpha")) > 0.01
+          ? 1
+          : 0
+        : 0;
+    const sig = [rec.isLock ? 1 : 0, ccTag, ccActive ? 1 : 0, natHid, ringHid, winCn, barVis].join("|");
     if (!force && rec.lastAuditSig === sig) return;
     rec.lastAuditSig = sig;
     try {
@@ -1242,7 +1249,9 @@
           " | win=" +
           winCn +
           " | reason=" +
-          (reason || "sync")
+          (reason || "sync") +
+          " | vis=" +
+          barVis
       );
     } catch (_) {}
   }
@@ -1474,6 +1483,13 @@
         if (isCCClassName(liveWinCn)) {
           rec.inCC = true;
           rec.isCCBar = true;
+        } else if (rec.isCCBar || rec.inCC) {
+          // Pooled STUIStatusBar moved from SBControlCenterWindow back into a non-CC window: clear CC latch!
+          rec.inCC = false;
+          rec.isCCBar = false;
+          rec.expanded = false;
+          rec.classified = false;
+          rec.roleFinal = false;
         }
         if (isLockClassName(liveWinCn)) rec.isLock = true;
       }
@@ -1701,10 +1717,23 @@
     );
   }
 
+  function isSkipDiscoverySubtree(cn) {
+    return (
+      isCCClassName(cn) ||
+      cn.indexOf("SBIcon") === 0 ||
+      cn.indexOf("SBFolder") === 0 ||
+      cn.indexOf("SBDock") === 0 ||
+      cn.indexOf("CHUIS") === 0 ||
+      cn.indexOf("WGWidget") === 0 ||
+      cn.indexOf("PBUIWallpaper") === 0 ||
+      cn.indexOf("MTMaterial") === 0
+    );
+  }
+
   function collectStatusBarsInTree(root, out, depth, maxDepth) {
     if (!root || depth > maxDepth) return;
     const cn = getClassName(root);
-    if (isCCClassName(cn)) return;
+    if (isSkipDiscoverySubtree(cn)) return;
     if (cn === "STUIStatusBar" || (cn.indexOf("STUIStatusBar") === 0 && responds(root, "foregroundView"))) {
       if (!containsObj(out, root)) out.push(root);
       return;
@@ -1720,12 +1749,51 @@
     }
   }
 
+  function collectAllAppWindows(app) {
+    const wins = [];
+    const addWinList = (list) => {
+      if (!list || !list.length) return;
+      for (let i = 0; i < list.length; i++) {
+        const w = list[i];
+        if (w && !containsObj(wins, w)) wins.push(w);
+      }
+    };
+    try {
+      const UIWindow = safeClass("UIWindow");
+      if (UIWindow && responds(UIWindow, "allWindowsIncludingInternalWindows:onlyVisibleWindows:")) {
+        addWinList(safeCall(UIWindow, "allWindowsIncludingInternalWindows:onlyVisibleWindows:", true, false));
+      }
+    } catch (_) {}
+    try {
+      if (app && responds(app, "connectedScenes")) {
+        const scenes = safeCall(app, "connectedScenes");
+        const arr = scenes && responds(scenes, "allObjects") ? safeCall(scenes, "allObjects") : scenes;
+        if (arr && arr.length) {
+          for (let i = 0; i < arr.length; i++) {
+            const sc = arr[i];
+            if (sc && responds(sc, "windows")) addWinList(safeCall(sc, "windows"));
+          }
+        }
+      }
+    } catch (_) {}
+    try {
+      if (app && responds(app, "windows")) addWinList(safeCall(app, "windows"));
+    } catch (_) {}
+    return wins;
+  }
+
   function discoverStatusBars() {
     const out = [];
     try {
       const direct = views("STUIStatusBar") || [];
       for (let i = 0; i < direct.length; i++) {
         if (direct[i] && !containsObj(out, direct[i])) out.push(direct[i]);
+      }
+    } catch (_) {}
+    try {
+      const wrappers = views("STUIStatusBar_Wrapper") || [];
+      for (let i = 0; i < wrappers.length; i++) {
+        collectStatusBarsInTree(wrappers[i], out, 0, 3);
       }
     } catch (_) {}
     try {
@@ -1742,14 +1810,13 @@
           : null;
       if (app) {
         if (responds(app, "statusBar")) collectStatusBarsInTree(safeCall(app, "statusBar"), out, 0, 4);
-        if (responds(app, "statusBarWindow")) collectStatusBarsInTree(safeCall(app, "statusBarWindow"), out, 0, 4);
-        if (responds(app, "windows")) {
-          const wins = safeCall(app, "windows") || [];
-          for (let i = 0; i < wins.length; i++) {
-            const w = wins[i];
-            if (w && isTargetHostWindowClass(getClassName(w))) {
-              collectStatusBarsInTree(w, out, 0, 5);
-            }
+        if (responds(app, "statusBarWindow")) collectStatusBarsInTree(safeCall(app, "statusBarWindow"), out, 0, 6);
+        const wins = collectAllAppWindows(app);
+        for (let i = 0; i < wins.length; i++) {
+          const w = wins[i];
+          const wcn = getClassName(w);
+          if (w && !isCCClassName(wcn)) {
+            collectStatusBarsInTree(w, out, 0, 10);
           }
         }
       }
@@ -1963,9 +2030,17 @@
     if (rec) {
       if (!rec.roleFinal) rec.classified = false;
       const win = safeCall(self, "window");
-      if (win && isCCClassName(getClassName(win))) {
-        rec.inCC = true;
-        rec.isCCBar = true;
+      if (win) {
+        if (isCCClassName(getClassName(win))) {
+          rec.inCC = true;
+          rec.isCCBar = true;
+        } else if (rec.isCCBar || rec.inCC) {
+          rec.inCC = false;
+          rec.isCCBar = false;
+          rec.expanded = false;
+          rec.classified = false;
+          rec.roleFinal = false;
+        }
       }
       if (rec.hiddenViews.length > 0) {
         applyVisibility(rec, computeShowRing(rec), "move_win_inline");
