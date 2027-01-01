@@ -1,10 +1,11 @@
-// DuoCluster 1.6.5 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.6 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
 //   - All hooks defer heavy work asynchronously via after() with generation guard (stateGen)
-//   - Early synchronous CC dismissal restore on _willDismiss / _beginDismissal / state=3 (SBStatusBarWindow first)
+//   - Non-CC bars (SBStatusBarWindow / Home / Lock / Switcher) stay showRing=1 across CC open/close
+//   - CC internal bars (SBControlCenterWindow / isCCBar=true) are strictly skipped (cc_bar_skip)
 //   - Caps detached win=nil pool records by dropping references only (never writing showRing=0)
 //   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
 //   - Screen-absolute right-ear anchor via UIScreen.mainScreen.bounds.width
@@ -18,7 +19,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.5";
+  const VERSION = "1.6.6";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -1115,12 +1116,15 @@
     return ccActive;
   }
 
+  // Non-CC bars (SBStatusBarWindow / Home / Lock / Switcher) NEVER flip to showRing=false when CC opens:
+  // iOS hides SBStatusBarWindow behind SBControlCenterWindow during CC, and CC renders its own independent
+  // status bar inside SBControlCenterWindow (isCCBar=true, skipped via cc_bar_skip). Keeping non-CC bars
+  // permanently armed eliminates BOTH CC-close native icon flashes and post-CC stuck-on-native bugs.
   function computeShowRing(rec) {
     if (!active || !rec || !rec.container) return false;
     if (rec.isCCBar || rec.inCC) return false;
     if (!rec.hasContent) return false;
     if (rec.expanded && cfg.ccBehavior === "expand") return false;
-    if (ccActive && cfg.ccBehavior === "expand") return false;
     return true;
   }
 
