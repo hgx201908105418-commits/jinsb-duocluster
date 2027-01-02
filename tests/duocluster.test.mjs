@@ -1982,6 +1982,77 @@ test("23. Multi-device Dynamic Island auto-alignment (Right Center / Next to Isl
   assert.ok(!TWEAK_SRC.includes("0.0001"), "must NOT re-introduce scale(0.0001)");
 });
 
+test("24. Zero horizontal shift across Home, CC(C), and Notification Center pull-down (prearm_pool -> win!=nil sync), plus CC(C) dismiss color inheritance in light Apps", () => {
+  const h = createJinsbHarness({ numericBool: true });
+  const white = h.makeColorObj(1, 1, 1, 1);
+  const black = h.makeColorObj(0, 0, 0, 1);
+
+  // 1) Light-background App main status bar (black textColor)
+  const sbWin = h.makeViewObj(
+    "SBStatusBarWindow",
+    { frame: [0, 0, 402, 874] },
+    { safeAreaInsets: () => [62, 0, 34, 0] }
+  );
+  const appBar = h.makeStatusBar({ battery: 82, charging: false, wifi: 3, cellularBars: 4, fgColor: black, dualSimView: true });
+  appBar.bar.__props.window = sbWin;
+  appBar.barProps.styleTextColor = black;
+
+  // 2) Pre-armed CC(C) bar created while win == nil (prearm_pool), then later attached inside an inset wrapper (+17.33pt)
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
+  const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 82, charging: false, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true });
+  ccCompact.bar.__methods["setFrame:"]([0, 0, 384.67, 54]);
+  ccCompact.fg.__methods["setFrame:"]([0, 0, 384.67, 54]);
+
+  // 3) Pre-armed Notification Center bar created while win == nil, then attached inside an inset wrapper (+32.67pt)
+  const ncWin = h.makeViewObj("SBCoverSheetWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
+  const ncBar = h.makeStatusBar({ hasWindow: false, battery: 82, charging: false, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true });
+  ncBar.bar.__methods["setFrame:"]([0, 0, 369.33, 54]);
+  ncBar.fg.__methods["setFrame:"]([0, 0, 369.33, 54]);
+
+  h.state.bars.push(appBar.bar, ccCompact.bar, ncBar.bar);
+  h.start();
+
+  const cApp = h.getContainer(appBar.fg);
+  const cCC = h.getContainer(ccCompact.fg);
+  const cNC = h.getContainer(ncBar.fg);
+  assert.ok(cApp && cCC && cNC);
+
+  // Attach pre-armed CC(C) bar into SBControlCenterWindow with +17.33pt wrapper offset, then fire fg_color(white)
+  const ccWrap = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [17.33, 0, 384.67, 54], window: ccWin }, { statusBar: () => ccCompact.bar, mode: () => 0 });
+  ccWrap.__methods["addSubview:"](ccCompact.bar);
+  ccWin.__methods["addSubview:"](ccWrap);
+  h.triggerFgColor(ccCompact.bar, white);
+
+  // Attach pre-armed NC bar into SBCoverSheetWindow with +32.67pt wrapper offset, then fire style_attr(white)
+  const ncWrap = h.makeViewObj("UIView", { frame: [32.67, 0, 369.33, 54], window: ncWin });
+  ncWrap.__methods["addSubview:"](ncBar.bar);
+  ncWin.__methods["addSubview:"](ncWrap);
+  h.triggerStyleUpdate(ncBar.bar, white);
+
+  // Verify synchronous coordinate correction BEFORE fireAfterTimers(): all 3 bars match screen-absolute X within < 0.5pt!
+  const appScreenCX = cApp.__props.frame[0] + cApp.__props.frame[2] / 2;
+  const ccScreenCX = 17.33 + cCC.__props.frame[0] + cCC.__props.frame[2] / 2;
+  const ncScreenCX = 32.67 + cNC.__props.frame[0] + cNC.__props.frame[2] / 2;
+  assert.ok(Math.abs(ccScreenCX - appScreenCX) < 0.5, `CC(C) screenX (${ccScreenCX}) must match App screenX (${appScreenCX}) within <0.5pt`);
+  assert.ok(Math.abs(ncScreenCX - appScreenCX) < 0.5, `NC screenX (${ncScreenCX}) must match App screenX (${appScreenCX}) within <0.5pt`);
+
+  // Verify diagnostic pos logs were emitted for all 3 windows with bar.bounds.width | superview.frame.x | targetScreenX | localX
+  const posLogs = h.logs.filter((l) => l.includes("pos | bar="));
+  assert.ok(posLogs.some((l) => l.includes("SBStatusBarWindow") && l.includes("bar.bounds.width=") && l.includes("superview.frame.x=") && l.includes("targetScreenX=") && l.includes("localX=")), "must log pos line for SBStatusBarWindow");
+  assert.ok(posLogs.some((l) => l.includes("SBControlCenterWindow")), "must log pos line for SBControlCenterWindow");
+  assert.ok(posLogs.some((l) => l.includes("SBCoverSheetWindow")), "must log pos line for SBCoverSheetWindow");
+
+  // Flush async color updates so CC(C) renders white while CC is open, while App bar stays strictly black (no global color pollution)
+  h.fireAfterTimers();
+  assert.equal(h.rgbHex(h.getLayers(cApp).dotActive.__props.fillColor), "#000000", "App bar must remain black while CC(C) is white");
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#ffffff", "CC(C) renders white while CC is open");
+
+  // Dismiss Control Center -> CC(C) must IMMEDIATELY inherit underlying light-App black foreground color synchronously!
+  h.triggerSBCCWillDismiss();
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "CC(C) must inherit black foreground color on _willDismiss");
+  assert.equal(h.getLabels(cCC).pct.__props.textColor.__props.r, 0, "CC(C) percentage text must switch to black on _willDismiss");
+});
+
 
 
 

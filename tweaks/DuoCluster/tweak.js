@@ -22,7 +22,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.7.0";
+  const VERSION = "1.7.1";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -83,6 +83,7 @@
   let recordSeq = 0;
   let timerTick = 0;
   let lastKnownClockCenterY = 0;
+  let lastKnownClockScreenY = 0;
   let lastKnownState = {
     pct: 100,
     charging: false,
@@ -364,9 +365,26 @@
       const rgba = cfg.customRGBA;
       return makeColor(rgba[0], rgba[1], rgba[2], rgba[3]);
     }
+    if (rec && rec.dismissInheritedColor) return rec.dismissInheritedColor;
+    // Per-bar independent styleAttributes().textColor cache (never shared globally across bars).
     const barStyle = readBarStyleColor(bar);
+    if (barStyle && rec) {
+      if (rec.cachedStyleTextColor && colorKey(barStyle) !== colorKey(rec.cachedStyleTextColor)) {
+        rec.styleColor = null;
+      }
+      rec.cachedStyleTextColor = barStyle;
+    }
     const barFg = responds(bar, "foregroundColor") ? safeCall(bar, "foregroundColor") : null;
-    return rec.styleColor || barStyle || barFg || sigColor || rightLblColor || anyLblColor || makeWhite(1, 1);
+    return (
+      (rec && rec.styleColor) ||
+      barStyle ||
+      barFg ||
+      (rec && rec.cachedStyleTextColor) ||
+      sigColor ||
+      rightLblColor ||
+      anyLblColor ||
+      makeWhite(1, 1)
+    );
   }
 
   function isAdaptiveColorMode() {
@@ -743,6 +761,7 @@
 
     if (rec.lastRenderKey === renderKey) return;
     rec.lastRenderKey = renderKey;
+    rec.lastRenderedTint = tint;
 
     const CATransaction = safeClass("CATransaction");
     if (CATransaction) {
@@ -1381,9 +1400,15 @@
       lastRenderKey: "",
       lastFrameKey: "",
       lastSize: 0,
+      lastBaseY: 0,
       lastSubCount: -1,
       lastRegionSubSum: -1,
       styleColor: null,
+      cachedStyleTextColor: null,
+      dismissInheritedColor: null,
+      lastRenderedTint: null,
+      positionedInWin: false,
+      lastPosLogSig: "",
       classified: false,
       roleFinal: false,
       inCC: false,
@@ -1503,6 +1528,91 @@
     return { cx: screenCX - hostOffsetX, hostOffsetX };
   }
 
+  // Unified zero-tree-walk repositioning whenever bar.window != nil:
+  // ALWAYS converts (targetScreenX, targetScreenY) from window/screen coordinates (nil) into
+  // ringContainer.superview's local coordinate space, and checks actual container.frame so
+  // prearm_pool coordinates or autoresizing shifts can never persist into a live window.
+  function repositionContainerInWindow(rec, win, reason) {
+    if (!rec || !win || !rec.container || !(rec.lastSize > 0)) return false;
+    const sv = safeCall(rec.container, "superview") || rec.host;
+    if (!sv) return false;
+
+    const screenW = getScreenWidth();
+    const pxScale = getScreenScale();
+    const sz = rec.lastSize;
+    const svBounds = safeCall(sv, "bounds");
+    const hostW = svBounds && svBounds[2] > 0 ? svBounds[2] : screenW;
+    const hostH = svBounds && svBounds[3] > 0 ? svBounds[3] : 54;
+    const targetScreenX = computeTargetScreenX(screenW, win, sz, pxScale);
+    const fallbackLocalY = (rec.lastBaseY > 0 ? rec.lastBaseY : hostH / 2.0) + cfg.offsetY;
+    const targetScreenY = (lastKnownClockScreenY > 0 ? lastKnownClockScreenY : rec.lastBaseY > 0 ? rec.lastBaseY : hostH / 2.0) + cfg.offsetY;
+
+    let localX;
+    let localY = fallbackLocalY;
+    if (responds(sv, "convertPoint:fromView:")) {
+      const pt = safeCall(sv, "convertPoint:fromView:", [targetScreenX, targetScreenY], null);
+      if (pt && pt.length >= 2 && Number.isFinite(pt[0])) {
+        localX = pt[0];
+        if (Number.isFinite(pt[1]) && pt[1] > -sz && pt[1] < hostH + sz) {
+          localY = pt[1];
+        }
+      }
+    }
+    if (!Number.isFinite(localX)) {
+      const loc = computeLocalCenterX(sv, win, screenW, targetScreenX, hostW, hostH);
+      localX = loc.cx;
+    }
+
+    const fx = snapPx(localX - sz / 2.0, pxScale);
+    const fy = snapPx(localY - sz / 2.0, pxScale);
+    const fk = fx.toFixed(3) + "," + fy.toFixed(3) + "," + sz;
+    const curFrame = safeCall(rec.container, "frame");
+    const moved =
+      !rec.positionedInWin ||
+      rec.lastFrameKey !== fk ||
+      !curFrame ||
+      Math.abs(curFrame[0] - fx) > 0.25 ||
+      Math.abs(curFrame[1] - fy) > 0.25 ||
+      Math.abs(curFrame[2] - sz) > 0.25;
+
+    if (moved) {
+      rec.lastFrameKey = fk;
+      safeCall(rec.container, "setFrame:", [fx, fy, sz, sz]);
+      safeCall(sv, "bringSubviewToFront:", rec.container);
+    }
+    rec.positionedInWin = true;
+
+    const barBounds = safeCall(rec.bar, "bounds");
+    const barW = barBounds && barBounds.length >= 4 ? Number(barBounds[2]).toFixed(1) : "?";
+    const svFrame = safeCall(sv, "frame");
+    const svX = svFrame && svFrame.length >= 4 ? Number(svFrame[0]).toFixed(1) : "?";
+    const winCn = getClassName(win);
+    const posSig = [winCn, barW, svX, targetScreenX.toFixed(1), localX.toFixed(1)].join("|");
+    if (rec.lastPosLogSig !== posSig) {
+      rec.lastPosLogSig = posSig;
+      try {
+        log(
+          LOG_PREFIX +
+            "pos | bar=" +
+            rec.id +
+            " | win=" +
+            winCn +
+            " | bar.bounds.width=" +
+            barW +
+            " | superview.frame.x=" +
+            svX +
+            " | targetScreenX=" +
+            targetScreenX.toFixed(2) +
+            " | localX=" +
+            localX.toFixed(2) +
+            " | reason=" +
+            (reason || "reposition")
+        );
+      } catch (_) {}
+    }
+    return moved;
+  }
+
   function syncBar(bar, fromTimer, forceFullScan, reason) {
     if (!bar) return;
     let rec = getOrCreateRecord(bar);
@@ -1529,8 +1639,11 @@
           rec.expanded = false;
           rec.classified = false;
           rec.roleFinal = false;
+          rec.dismissInheritedColor = null;
         }
         if (isLockClassName(liveWinCn)) rec.isLock = true;
+      } else {
+        rec.positionedInWin = false;
       }
 
       if (!rec.classified) {
@@ -1581,22 +1694,10 @@
           } else {
             rec.windowless = 0;
           }
-          if (hasWindow && rec.lastBaseY > 0) {
-            const screenW = getScreenWidth();
-            const pxScale = getScreenScale();
-            const bounds = safeCall(rec.host, "bounds");
-            const hostW = bounds && bounds[2] > 0 ? bounds[2] : screenW;
-            const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
-            const screenCX = computeTargetScreenX(screenW, liveWin, rec.lastSize, pxScale);
-            const loc = computeLocalCenterX(rec.host, liveWin, screenW, screenCX, hostW, hostH);
-            const fx = snapPx(loc.cx - rec.lastSize / 2.0, pxScale);
-            const fy = snapPx(rec.lastBaseY + cfg.offsetY - rec.lastSize / 2.0, pxScale);
-            const fk = fx.toFixed(3) + "," + fy.toFixed(3) + "," + rec.lastSize;
-            if (rec.lastFrameKey !== fk) {
-              rec.lastFrameKey = fk;
-              safeCall(rec.container, "setFrame:", [fx, fy, rec.lastSize, rec.lastSize]);
-              safeCall(rec.host, "bringSubviewToFront:", rec.container);
-            }
+          if (hasWindow) {
+            repositionContainerInWindow(rec, liveWin, reason || "fast_sync");
+          } else {
+            rec.positionedInWin = false;
           }
           const wantRing = computeShowRing(rec);
           const tagReason = reason || (hasWindow ? "fast_sync" : "fast_pool");
@@ -1640,6 +1741,7 @@
         rec.lastFrameKey = "";
         rec.lastSize = 0;
         rec.lastBaseY = 0;
+        rec.positionedInWin = false;
         rec.lastSubCount = -1;
         rec.lastRegionSubSum = -1;
       } else if (!equalObj(safeCall(rec.container, "superview"), host)) {
@@ -1726,6 +1828,12 @@
       // Align vertical Y uniformly to left clock label center.y + offsetY (cached for bars without clock, e.g. CC(C)).
       if (ctx.clockRect) {
         lastKnownClockCenterY = ctx.clockRect[1] + ctx.clockRect[3] / 2.0;
+        if (win && responds(host, "convertRect:toView:")) {
+          const crWin = safeCall(host, "convertRect:toView:", ctx.clockRect, null);
+          if (crWin && crWin.length === 4 && Number.isFinite(crWin[1]) && Number.isFinite(crWin[3])) {
+            lastKnownClockScreenY = crWin[1] + crWin[3] / 2.0;
+          }
+        }
       }
       const baseY = ctx.clockRect
         ? ctx.clockRect[1] + ctx.clockRect[3] / 2.0
@@ -1735,17 +1843,23 @@
             ? ctx.battRect[1] + ctx.battRect[3] / 2.0
             : hostH / 2.0;
       rec.lastBaseY = baseY;
-      const cy = baseY + cfg.offsetY;
-      const fx = snapPx(loc.cx - sz / 2.0, pxScale);
-      const fy = snapPx(cy - sz / 2.0, pxScale);
-      const frameKey = fx.toFixed(3) + "," + fy.toFixed(3) + "," + sz;
+      if (rec.lastSize !== sz) rec.lastRenderKey = "";
       rec.lastSize = sz;
 
-      if (rec.lastFrameKey !== frameKey) {
-        rec.lastFrameKey = frameKey;
-        rec.lastRenderKey = "";
-        safeCall(rec.container, "setFrame:", [fx, fy, sz, sz]);
-        safeCall(host, "bringSubviewToFront:", rec.container);
+      if (hasWindow) {
+        repositionContainerInWindow(rec, win, reason || "full_sync");
+      } else {
+        rec.positionedInWin = false;
+        const cy = baseY + cfg.offsetY;
+        const fx = snapPx(loc.cx - sz / 2.0, pxScale);
+        const fy = snapPx(cy - sz / 2.0, pxScale);
+        const frameKey = fx.toFixed(3) + "," + fy.toFixed(3) + "," + sz;
+        if (rec.lastFrameKey !== frameKey) {
+          rec.lastFrameKey = frameKey;
+          rec.lastRenderKey = "";
+          safeCall(rec.container, "setFrame:", [fx, fy, sz, sz]);
+          safeCall(host, "bringSubviewToFront:", rec.container);
+        }
       }
 
       renderWidget(rec, state, tint, sz);
@@ -2026,8 +2140,16 @@
     orig();
     if (!active) return;
     const rec = findRecordForBar(self);
-    if (rec && rec.hiddenViews.length > 0) {
-      applyVisibility(rec, computeShowRing(rec), "style_inline");
+    if (rec && rec.container) {
+      const win = safeCall(self, "window");
+      if (win) {
+        repositionContainerInWindow(rec, win, "style_attr");
+      } else {
+        rec.positionedInWin = false;
+      }
+      if (rec.hiddenViews.length > 0) {
+        applyVisibility(rec, computeShowRing(rec), "style_inline");
+      }
     }
     const isNew = !rec || !rec.container;
     if (isNew || isAdaptiveColorMode()) {
@@ -2040,6 +2162,12 @@
     if (!active) return;
     const rec = findRecordForBar(self);
     if (rec && rec.container) {
+      const win = safeCall(self, "window");
+      if (win) {
+        repositionContainerInWindow(rec, win, "fg_color");
+      } else {
+        rec.positionedInWin = false;
+      }
       if (rec.hiddenViews.length > 0) {
         applyVisibility(rec, computeShowRing(rec), "fg_inline");
       }
@@ -2066,6 +2194,7 @@
     if (!active) return;
     const win = safeCall(self, "window");
     const rec = findRecordForBar(self);
+    if (rec) rec.dismissInheritedColor = null;
     if (rec && rec.container) {
       if (!rec.roleFinal) rec.classified = false;
       if (win) {
@@ -2080,6 +2209,9 @@
           rec.classified = false;
           rec.roleFinal = false;
         }
+        repositionContainerInWindow(rec, win, "move_win");
+      } else {
+        rec.positionedInWin = false;
       }
       if (rec.hiddenViews.length > 0) {
         applyVisibility(rec, computeShowRing(rec), "move_win_inline");
@@ -2103,20 +2235,41 @@
   });
 
   // Silent pre-arm before CC(C) exits: quietly re-enforces nativeHidden=true + ringHidden=false on live non-CC
-  // bars (SBStatusBarWindow / Home / Lock / Switcher) using cached refs only (zero tree walks, zero redraws,
-  // zero global_flush) so the handoff frame when CC(C) disappears NEVER flashes stock Wi-Fi/Battery.
+  // bars (SBStatusBarWindow / Home / Lock / Switcher) using cached refs only, AND inherits the underlying main
+  // status bar's foreground color onto CC(C) compact bar so light-App dismissal never flashes white text.
   const hSBCCWillDismiss = installHook("SBControlCenterController", "_willDismiss", (self, orig) => {
     const res = orig();
     if (!active) return res;
     const ordered = getOrderedRecords(true);
+    let mainTint = null;
     for (let i = 0; i < ordered.length; i++) {
       const rec = ordered[i];
       if (!rec || rec.isCCBar || rec.inCC || rec.expanded || !rec.container) continue;
+      const win = safeCall(rec.bar, "window");
+      if (!mainTint) {
+        const barStyle = readBarStyleColor(rec.bar);
+        if (barStyle) rec.cachedStyleTextColor = barStyle;
+        const barFg = responds(rec.bar, "foregroundColor") ? safeCall(rec.bar, "foregroundColor") : null;
+        mainTint = barStyle || barFg || rec.cachedStyleTextColor || rec.styleColor || null;
+      }
       if (rec.host && !equalObj(safeCall(rec.container, "superview"), rec.host)) {
         safeCall(rec.host, "addSubview:", rec.container);
       }
+      if (win) repositionContainerInWindow(rec, win, "sb_cc_will_dismiss_prearm");
       if (rec.host) safeCall(rec.host, "bringSubviewToFront:", rec.container);
       applyVisibility(rec, true, "sb_cc_will_dismiss_prearm");
+    }
+    for (let i = 0; i < ordered.length; i++) {
+      const rec = ordered[i];
+      if (!rec || !(rec.isCCBar || rec.inCC) || rec.expanded || !rec.container) continue;
+      const win = safeCall(rec.bar, "window");
+      if (win) repositionContainerInWindow(rec, win, "sb_cc_will_dismiss");
+      if (isAdaptiveColorMode() && mainTint) {
+        rec.dismissInheritedColor = mainTint;
+        if (colorKey(mainTint) !== colorKey(rec.lastRenderedTint) && rec.lastSize > 0) {
+          renderWidget(rec, lastKnownState, mainTint, rec.lastSize);
+        }
+      }
     }
     return res;
   });
