@@ -232,6 +232,7 @@ function createJinsbHarness(opts = {}) {
       lineWidth: 1,
       lineCap: "butt",
       hidden: false,
+      actions: null,
     };
     return makeObj(
       className,
@@ -267,6 +268,10 @@ function createJinsbHarness(opts = {}) {
           props.hidden = !!h;
         },
         isHidden: () => props.hidden,
+        "setActions:": (act) => {
+          props.actions = act;
+        },
+        actions: () => props.actions,
       },
       props
     );
@@ -478,6 +483,28 @@ function createJinsbHarness(opts = {}) {
     }),
     NSProcessInfo: makeObj("NSProcessInfoClass", {
       processInfo: () => makeObj("NSProcessInfo", { isLowPowerModeEnabled: () => !!state.lowPower }),
+    }),
+    NSNull: (() => {
+      const nullSingleton = makeObj("NSNull", {});
+      return makeObj("NSNullClass", {
+        null: () => nullSingleton,
+      });
+    })(),
+    NSMutableDictionary: makeObj("NSMutableDictionaryClass", {
+      dictionary: () => {
+        const map = {};
+        return makeObj(
+          "NSMutableDictionary",
+          {
+            "setObject:forKey:": (obj, key) => {
+              map[String(key)] = obj;
+            },
+            "objectForKey:": (key) => (Object.prototype.hasOwnProperty.call(map, String(key)) ? map[String(key)] : null),
+            count: () => Object.keys(map).length,
+          },
+          { map }
+        );
+      },
     }),
     STUIStatusBar: makeObj("STUIStatusBarClass", {}),
     STUIStatusBarStringView: makeObj("STUIStatusBarStringViewClass", {}),
@@ -2366,6 +2393,44 @@ test("29. v1.7.8: FBSceneManager cross-process foreground App dark/light detecti
   sbWin.__props.hidden = true;
   h.triggerSBCCWillDismiss();
   assert.ok(h.logs.some((l) => l.includes("cc_dismiss_dark | appDark=null | finalDark=true")), "no external app must return null and keep cached lastKnownNonCCDark");
+});
+
+test("30. v1.7.9: zero global CATransaction calls and per-layer NSNull actions set on all CAShapeLayers", () => {
+  const h = createJinsbHarness({ numericBool: true });
+  const black = h.makeColorObj(0, 0, 0, 1);
+  const white = h.makeColorObj(1, 1, 1, 1);
+
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] });
+  const sbBar = h.makeStatusBar({ battery: 82, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true });
+  sbBar.bar.__props.window = sbWin;
+  h.state.bars.push(sbBar.bar);
+  h.start();
+
+  // Exercise data update, foreground color switch, and CC _willDismiss
+  sbBar.dataState.battery = 54;
+  h.triggerDataUpdate(sbBar.bar);
+  h.fireAfterTimers();
+  h.triggerFgColor(sbBar.bar, black);
+  h.fireAfterTimers();
+  h.triggerSBCCWillDismiss();
+
+  assert.equal(h.errors.length, 0);
+  assert.equal(h.stats.invalidSelectorCalls.length, 0);
+  assert.equal(h.txBalance.begins, 0, "must NEVER call CATransaction.begin");
+  assert.equal(h.txBalance.commits, 0, "must NEVER call CATransaction.commit");
+  assert.ok(!TWEAK_SRC.includes("CATransaction"), "tweak.js must not reference global CATransaction");
+
+  const c = h.getContainer(sbBar.fg);
+  const L = h.getLayers(c);
+  const expectedKeys = ["path", "fillColor", "strokeColor", "lineWidth", "hidden", "position", "bounds"];
+  for (const [layerName, layer] of Object.entries(L)) {
+    const actions = layer.__props.actions;
+    assert.ok(actions && actions.__class === "NSMutableDictionary", `${layerName} must have NSMutableDictionary actions`);
+    for (const k of expectedKeys) {
+      const val = actions.__props.map[k];
+      assert.ok(val && val.__class === "NSNull", `${layerName}.actions[${k}] must be NSNull`);
+    }
+  }
 });
 
 

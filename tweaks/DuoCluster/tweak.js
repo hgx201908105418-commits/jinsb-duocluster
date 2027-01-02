@@ -16,13 +16,13 @@
 //   - CGPath / CGColor passed opaquely as JSPtr (safe on A19 Pro MTE, jinsb 1.0.11+)
 //   - respondsToSelector: checked & cached before optional getters (fixes Issue #65)
 //   - CIColor luminance calculation instead of UIColor getRed:green:blue:alpha:
-//   - Diff-keyed redraws & CATransaction disabled actions (low CPU, Issue #99)
+//   - Diff-keyed redraws & per-layer disabled implicit actions (low CPU, Issue #99)
 //   - Full whenGone() & onSwitch(false) restoration
 
 (() => {
   "use strict";
 
-  const VERSION = "1.7.8";
+  const VERSION = "1.7.9";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -44,6 +44,15 @@
   const MAX_DETACHED_NON_CC = 4;
   const DETACHED_NON_CC_TICKS = 6;
   const CLOCK_TEXT_RE = /^\d{1,2}:\d{2}/;
+  const NO_ANIM_LAYER_KEYS = [
+    "path",
+    "fillColor",
+    "strokeColor",
+    "lineWidth",
+    "hidden",
+    "position",
+    "bounds",
+  ];
 
   // Fallback mapping when stock cellular type string isn't visible.
   const CELL_TYPE_MAP = {
@@ -86,6 +95,7 @@
   let lastKnownBattAnchorDeltaX = null;
   let lastKnownNonCCDark = false;
   let ccDismissing = false;
+  let cachedNoAnimActions = null;
   let lastKnownState = {
     pct: 100,
     charging: false,
@@ -690,12 +700,37 @@
     return removed;
   }
 
+  function getNoAnimLayerActions() {
+    if (cachedNoAnimActions) return cachedNoAnimActions;
+    const DictCls = safeClass("NSMutableDictionary");
+    const NullCls = safeClass("NSNull");
+    if (!DictCls || !NullCls || !responds(NullCls, "null")) return null;
+    const nullObj = safeCall(NullCls, "null");
+    if (!nullObj) return null;
+    let dict = null;
+    if (responds(DictCls, "dictionary")) {
+      dict = safeCall(DictCls, "dictionary");
+    } else if (responds(DictCls, "new")) {
+      dict = safeCall(DictCls, "new");
+    }
+    if (!dict || !responds(dict, "setObject:forKey:")) return null;
+    for (let i = 0; i < NO_ANIM_LAYER_KEYS.length; i++) {
+      safeCall(dict, "setObject:forKey:", nullObj, NO_ANIM_LAYER_KEYS[i]);
+    }
+    cachedNoAnimActions = dict;
+    return dict;
+  }
+
   function createShapeLayer(parentLayer, isStroke) {
     const CAShapeLayer = safeClass("CAShapeLayer");
     const l = safeCall(CAShapeLayer, "layer");
     safeCall(l, "setFillColor:", null);
     safeCall(l, "setStrokeColor:", null);
     if (isStroke) safeCall(l, "setLineCap:", "round");
+    const noAnim = getNoAnimLayerActions();
+    if (noAnim && responds(l, "setActions:")) {
+      safeCall(l, "setActions:", noAnim);
+    }
     safeCall(parentLayer, "addSublayer:", l);
     return l;
   }
@@ -788,169 +823,159 @@
     rec.lastRenderKey = renderKey;
     rec.lastRenderedTint = tint;
 
-    const CATransaction = safeClass("CATransaction");
-    if (CATransaction) {
-      safeCall(CATransaction, "begin");
-      safeCall(CATransaction, "setDisableActions:", true);
+    const c = makeCoord(sz);
+    const useDarkPill = cfg.ringBackdrop === "dark_pill";
+    const dark = useDarkPill && isAdaptiveColorMode() ? false : isColorDark(tint);
+    const activeCol = useDarkPill && isAdaptiveColorMode() ? makeWhite(1, 1) : tint || makeWhite(dark ? 0 : 1, 1);
+    const inactiveCol = dark ? makeWhite(0, 0x38 / 255.0) : makeWhite(1, 0x55 / 255.0);
+    const battCol = resolveBatteryColor(state, activeCol);
+
+    const cx = c.X(DESIGN_CX);
+    const cy = c.Y(DESIGN_CY);
+    const r = RING_RADIUS * c.s;
+    const ringW = RING_WIDTH * c.s;
+    const lvl = clamp(state.pct / 100.0, 0.0, 1.0);
+    const L = rec.layers;
+    const LB = rec.labels;
+    const UIFont = safeClass("UIFont");
+
+    if (L.backdrop) {
+      if (useDarkPill) {
+        setLayerFill(L.backdrop, makeColor(0, 0, 0, 0.72));
+        setLayerPath(L.backdrop, makePillPath(sz / 2.0, sz / 2.0, sz + 8.0, sz + 4.0));
+      } else {
+        safeCall(L.backdrop, "setHidden:", true);
+      }
     }
 
-    try {
-      const c = makeCoord(sz);
-      const useDarkPill = cfg.ringBackdrop === "dark_pill";
-      const dark = useDarkPill && isAdaptiveColorMode() ? false : isColorDark(tint);
-      const activeCol = useDarkPill && isAdaptiveColorMode() ? makeWhite(1, 1) : tint || makeWhite(dark ? 0 : 1, 1);
-      const inactiveCol = dark ? makeWhite(0, 0x38 / 255.0) : makeWhite(1, 0x55 / 255.0);
-      const battCol = resolveBatteryColor(state, activeCol);
-
-      const cx = c.X(DESIGN_CX);
-      const cy = c.Y(DESIGN_CY);
-      const r = RING_RADIUS * c.s;
-      const ringW = RING_WIDTH * c.s;
-      const lvl = clamp(state.pct / 100.0, 0.0, 1.0);
-      const L = rec.layers;
-      const LB = rec.labels;
-      const UIFont = safeClass("UIFont");
-
-      if (L.backdrop) {
-        if (useDarkPill) {
-          setLayerFill(L.backdrop, makeColor(0, 0, 0, 0.72));
-          setLayerPath(L.backdrop, makePillPath(sz / 2.0, sz / 2.0, sz + 8.0, sz + 4.0));
-        } else {
-          safeCall(L.backdrop, "setHidden:", true);
-        }
+    // 1) Battery ring & top percentage OR solo centered charging bolt
+    if (!showPctNow && !showBoltNow) {
+      setLayerStroke(L.track, inactiveCol, ringW);
+      setLayerPath(L.track, makeArcPath(cx, cy, r, ARC_START, ARC_END));
+      if (lvl > 0) {
+        setLayerStroke(L.progress, battCol, ringW);
+        setLayerPath(L.progress, makeArcPath(cx, cy, r, ARC_START, ARC_START + ARC_SWEEP * lvl));
+      } else {
+        safeCall(L.progress, "setHidden:", true);
+      }
+      safeCall(LB.pct, "setHidden:", true);
+      safeCall(L.bolt, "setHidden:", true);
+    } else {
+      let leftTopEnd = 236.0;
+      let rightTopStart = 304.0;
+      if (showBoltNow) {
+        // Tighter 46-degree gap framing the solo centered lightning bolt.
+        leftTopEnd = 247.0;
+        rightTopStart = 293.0;
+      } else if (state.pct >= 100) {
+        leftTopEnd = 229.0;
+        rightTopStart = 311.0;
       }
 
-      // 1) Battery ring & top percentage OR solo centered charging bolt
-      if (!showPctNow && !showBoltNow) {
-        setLayerStroke(L.track, inactiveCol, ringW);
-        setLayerPath(L.track, makeArcPath(cx, cy, r, ARC_START, ARC_END));
-        if (lvl > 0) {
-          setLayerStroke(L.progress, battCol, ringW);
-          setLayerPath(L.progress, makeArcPath(cx, cy, r, ARC_START, ARC_START + ARC_SWEEP * lvl));
-        } else {
-          safeCall(L.progress, "setHidden:", true);
-        }
+      const trackPaths = [
+        makeArcPath(cx, cy, r, ARC_START, leftTopEnd),
+        makeArcPath(cx, cy, r, rightTopStart, ARC_END),
+      ];
+      setLayerStroke(L.track, inactiveCol, ringW);
+      setLayerPath(L.track, combinePaths(trackPaths));
+
+      const progEnd = ARC_START + ARC_SWEEP * lvl;
+      const progPaths = [];
+      if (progEnd > ARC_START && lvl > 0) {
+        progPaths.push(makeArcPath(cx, cy, r, ARC_START, Math.min(progEnd, leftTopEnd)));
+      }
+      if (progEnd > rightTopStart) {
+        progPaths.push(makeArcPath(cx, cy, r, rightTopStart, Math.min(progEnd, ARC_END)));
+      }
+      if (progPaths.length > 0) {
+        setLayerStroke(L.progress, battCol, ringW);
+        setLayerPath(L.progress, combinePaths(progPaths));
+      } else {
+        safeCall(L.progress, "setHidden:", true);
+      }
+
+      if (showBoltNow) {
         safeCall(LB.pct, "setHidden:", true);
+        const boltW = 64 * c.s;
+        const boltH = 96 * c.s;
+        setLayerFill(L.bolt, battCol);
+        setLayerPath(L.bolt, makeBoltPath(c.X(DESIGN_CX) - boltW / 2.0, c.Y(56) - boltH / 2.0, boltW, boltH));
+      } else {
+        const pctText = String(state.pct);
+        const pctFontSize = 90 * c.s;
+        const pctFont = safeCall(UIFont, "boldSystemFontOfSize:", pctFontSize);
+        if (pctFont) safeCall(LB.pct, "setFont:", pctFont);
+        safeCall(LB.pct, "setTextColor:", activeCol);
+        safeCall(LB.pct, "setText:", pctText);
+
+        const estH = 108 * c.s;
+        let tw = (pctText.length * 52 + 8) * c.s;
+        const fit = safeCall(LB.pct, "sizeThatFits:", [210 * c.s, estH]);
+        if (fit && fit[0] > 0) tw = clamp(fit[0] + 4 * c.s, 42 * c.s, 175 * c.s);
+
+        const boxW = Math.max(tw, 80 * c.s);
+        safeCall(LB.pct, "setFrame:", [c.X(DESIGN_CX) - boxW / 2.0, c.Y(60) - estH / 2.0, boxW, estH]);
+        safeCall(LB.pct, "setHidden:", false);
         safeCall(L.bolt, "setHidden:", true);
-      } else {
-        let leftTopEnd = 236.0;
-        let rightTopStart = 304.0;
-        if (showBoltNow) {
-          // Tighter 46-degree gap framing the solo centered lightning bolt.
-          leftTopEnd = 247.0;
-          rightTopStart = 293.0;
-        } else if (state.pct >= 100) {
-          leftTopEnd = 229.0;
-          rightTopStart = 311.0;
-        }
-
-        const trackPaths = [
-          makeArcPath(cx, cy, r, ARC_START, leftTopEnd),
-          makeArcPath(cx, cy, r, rightTopStart, ARC_END),
-        ];
-        setLayerStroke(L.track, inactiveCol, ringW);
-        setLayerPath(L.track, combinePaths(trackPaths));
-
-        const progEnd = ARC_START + ARC_SWEEP * lvl;
-        const progPaths = [];
-        if (progEnd > ARC_START && lvl > 0) {
-          progPaths.push(makeArcPath(cx, cy, r, ARC_START, Math.min(progEnd, leftTopEnd)));
-        }
-        if (progEnd > rightTopStart) {
-          progPaths.push(makeArcPath(cx, cy, r, rightTopStart, Math.min(progEnd, ARC_END)));
-        }
-        if (progPaths.length > 0) {
-          setLayerStroke(L.progress, battCol, ringW);
-          setLayerPath(L.progress, combinePaths(progPaths));
-        } else {
-          safeCall(L.progress, "setHidden:", true);
-        }
-
-        if (showBoltNow) {
-          safeCall(LB.pct, "setHidden:", true);
-          const boltW = 64 * c.s;
-          const boltH = 96 * c.s;
-          setLayerFill(L.bolt, battCol);
-          setLayerPath(L.bolt, makeBoltPath(c.X(DESIGN_CX) - boltW / 2.0, c.Y(56) - boltH / 2.0, boltW, boltH));
-        } else {
-          const pctText = String(state.pct);
-          const pctFontSize = 90 * c.s;
-          const pctFont = safeCall(UIFont, "boldSystemFontOfSize:", pctFontSize);
-          if (pctFont) safeCall(LB.pct, "setFont:", pctFont);
-          safeCall(LB.pct, "setTextColor:", activeCol);
-          safeCall(LB.pct, "setText:", pctText);
-
-          const estH = 108 * c.s;
-          let tw = (pctText.length * 52 + 8) * c.s;
-          const fit = safeCall(LB.pct, "sizeThatFits:", [210 * c.s, estH]);
-          if (fit && fit[0] > 0) tw = clamp(fit[0] + 4 * c.s, 42 * c.s, 175 * c.s);
-
-          const boxW = Math.max(tw, 80 * c.s);
-          safeCall(LB.pct, "setFrame:", [c.X(DESIGN_CX) - boxW / 2.0, c.Y(60) - estH / 2.0, boxW, estH]);
-          safeCall(LB.pct, "setHidden:", false);
-          safeCall(L.bolt, "setHidden:", true);
-        }
       }
+    }
 
-      // 2) Cellular dots (4 dots; all dimmed in airplane mode)
-      const shownCell = state.airplane ? 0 : state.cellBars;
-      const activeDots = [];
-      const inactiveDots = [];
-      for (let i = 0; i < 4; i++) {
-        const dp = makeCirclePath(c.X(DOT_X[i]), c.Y(DOT_Y[i]), DOT_RADIUS * c.s);
-        if (shownCell > i) activeDots.push(dp);
-        else inactiveDots.push(dp);
-      }
-      setLayerFill(L.dotActive, activeCol);
-      setLayerPath(L.dotActive, combinePaths(activeDots));
-      setLayerFill(L.dotInactive, inactiveCol);
-      setLayerPath(L.dotInactive, combinePaths(inactiveDots));
+    // 2) Cellular dots (4 dots; all dimmed in airplane mode)
+    const shownCell = state.airplane ? 0 : state.cellBars;
+    const activeDots = [];
+    const inactiveDots = [];
+    for (let i = 0; i < 4; i++) {
+      const dp = makeCirclePath(c.X(DOT_X[i]), c.Y(DOT_Y[i]), DOT_RADIUS * c.s);
+      if (shownCell > i) activeDots.push(dp);
+      else inactiveDots.push(dp);
+    }
+    setLayerFill(L.dotActive, activeCol);
+    setLayerPath(L.dotActive, combinePaths(activeDots));
+    setLayerFill(L.dotInactive, inactiveCol);
+    setLayerPath(L.dotInactive, combinePaths(inactiveDots));
 
-      // 3) Center indicator (Wi-Fi / Airplane / Cellular Type)
-      if (wifiConnected) {
-        const wAct = [];
-        const wInact = [];
-        (state.wifi >= 2 ? wAct : wInact).push(makeWifiArcPath(1, c));
-        (state.wifi >= 1 ? wAct : wInact).push(makeWifiArcPath(2, c));
-        const wifiW = WIFI_WIDTH * c.s;
-        setLayerStroke(L.wifiActive, activeCol, wifiW);
-        setLayerPath(L.wifiActive, combinePaths(wAct));
-        setLayerStroke(L.wifiInactive, inactiveCol, wifiW);
-        setLayerPath(L.wifiInactive, combinePaths(wInact));
-        setLayerFill(L.wifiDrop, activeCol);
-        setLayerPath(L.wifiDrop, makeWifiDropPath(c));
-        safeCall(L.plane, "setHidden:", true);
-        safeCall(LB.net, "setHidden:", true);
-      } else if (state.airplane) {
-        safeCall(L.wifiActive, "setHidden:", true);
-        safeCall(L.wifiInactive, "setHidden:", true);
-        safeCall(L.wifiDrop, "setHidden:", true);
-        safeCall(LB.net, "setHidden:", true);
-        setLayerFill(L.plane, activeCol);
-        setLayerPath(L.plane, makeAirplanePath(c));
-      } else if (cellText) {
-        safeCall(L.wifiActive, "setHidden:", true);
-        safeCall(L.wifiInactive, "setHidden:", true);
-        safeCall(L.wifiDrop, "setHidden:", true);
-        safeCall(L.plane, "setHidden:", true);
-        const netFontSize = (cellText.length <= 2 ? 124 : cellText.length <= 3 ? 104 : cellText.length <= 4 ? 86 : 72) * c.s;
-        const netFont = safeCall(UIFont, "boldSystemFontOfSize:", netFontSize);
-        if (netFont) safeCall(LB.net, "setFont:", netFont);
-        safeCall(LB.net, "setTextColor:", activeCol);
-        safeCall(LB.net, "setText:", cellText);
-        const nw = 220 * c.s;
-        const nh = 135 * c.s;
-        safeCall(LB.net, "setFrame:", [c.X(DESIGN_CX) - nw / 2.0, c.Y(222) - nh / 2.0, nw, nh]);
-        safeCall(LB.net, "setHidden:", false);
-      } else {
-        safeCall(L.wifiActive, "setHidden:", true);
-        safeCall(L.wifiInactive, "setHidden:", true);
-        safeCall(L.wifiDrop, "setHidden:", true);
-        safeCall(L.plane, "setHidden:", true);
-        safeCall(LB.net, "setHidden:", true);
-      }
-    } finally {
-      if (CATransaction) safeCall(CATransaction, "commit");
+    // 3) Center indicator (Wi-Fi / Airplane / Cellular Type)
+    if (wifiConnected) {
+      const wAct = [];
+      const wInact = [];
+      (state.wifi >= 2 ? wAct : wInact).push(makeWifiArcPath(1, c));
+      (state.wifi >= 1 ? wAct : wInact).push(makeWifiArcPath(2, c));
+      const wifiW = WIFI_WIDTH * c.s;
+      setLayerStroke(L.wifiActive, activeCol, wifiW);
+      setLayerPath(L.wifiActive, combinePaths(wAct));
+      setLayerStroke(L.wifiInactive, inactiveCol, wifiW);
+      setLayerPath(L.wifiInactive, combinePaths(wInact));
+      setLayerFill(L.wifiDrop, activeCol);
+      setLayerPath(L.wifiDrop, makeWifiDropPath(c));
+      safeCall(L.plane, "setHidden:", true);
+      safeCall(LB.net, "setHidden:", true);
+    } else if (state.airplane) {
+      safeCall(L.wifiActive, "setHidden:", true);
+      safeCall(L.wifiInactive, "setHidden:", true);
+      safeCall(L.wifiDrop, "setHidden:", true);
+      safeCall(LB.net, "setHidden:", true);
+      setLayerFill(L.plane, activeCol);
+      setLayerPath(L.plane, makeAirplanePath(c));
+    } else if (cellText) {
+      safeCall(L.wifiActive, "setHidden:", true);
+      safeCall(L.wifiInactive, "setHidden:", true);
+      safeCall(L.wifiDrop, "setHidden:", true);
+      safeCall(L.plane, "setHidden:", true);
+      const netFontSize = (cellText.length <= 2 ? 124 : cellText.length <= 3 ? 104 : cellText.length <= 4 ? 86 : 72) * c.s;
+      const netFont = safeCall(UIFont, "boldSystemFontOfSize:", netFontSize);
+      if (netFont) safeCall(LB.net, "setFont:", netFont);
+      safeCall(LB.net, "setTextColor:", activeCol);
+      safeCall(LB.net, "setText:", cellText);
+      const nw = 220 * c.s;
+      const nh = 135 * c.s;
+      safeCall(LB.net, "setFrame:", [c.X(DESIGN_CX) - nw / 2.0, c.Y(222) - nh / 2.0, nw, nh]);
+      safeCall(LB.net, "setHidden:", false);
+    } else {
+      safeCall(L.wifiActive, "setHidden:", true);
+      safeCall(L.wifiInactive, "setHidden:", true);
+      safeCall(L.wifiDrop, "setHidden:", true);
+      safeCall(L.plane, "setHidden:", true);
+      safeCall(LB.net, "setHidden:", true);
     }
   }
 
