@@ -22,7 +22,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.7.5";
+  const VERSION = "1.7.6";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -255,7 +255,7 @@
     const customHex = String(pref("customColor") || "FFFFFF");
     return {
       alignMode,
-      islandGap: parseNumber("islandGap", 6, 0, 20),
+      islandGap: parseNumber("islandGap", 6, 0, 80),
       lockHorizontalX: parseBool("lockHorizontalX", true),
       ringBackdrop,
       ccBehavior,

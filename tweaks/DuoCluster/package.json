@@ -1,7 +1,7 @@
 {
   "id": "com.antigravity.duocluster",
   "name": "DuoCluster",
-  "version": "1.7.5",
+  "version": "1.7.6",
   "author": "Antigravity",
   "section": "Status Bar",
   "only": "bar",
@@ -27,7 +27,7 @@
       "kind": "slider",
       "default": 6,
       "min": 0,
-      "max": 20,
+      "max": 80,
       "step": 1
     },
     {
