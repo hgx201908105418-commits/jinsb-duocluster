@@ -522,6 +522,7 @@ function createJinsbHarness(opts = {}) {
     modernBars: [],
     sceneWindows: [],
     allWindows: [],
+    apertureViews: [],
     teachableContainers: [],
     grabberViews: [],
   };
@@ -529,6 +530,7 @@ function createJinsbHarness(opts = {}) {
   const allViewsByClass = {
     STUIStatusBar: () => state.bars,
     UIStatusBar_Modern: () => state.modernBars,
+    SBSystemApertureContainerView: () => state.apertureViews,
     CSTeachableMomentsContainerView: () => state.teachableContainers,
     CSControlCenterGrabberView: () => state.grabberViews,
   };
@@ -881,9 +883,9 @@ function createJinsbHarness(opts = {}) {
   }
 
   function getLayers(container) {
-    const [track, progress, dotInactive, dotActive, wifiInactive, wifiActive, wifiDrop, plane, bolt] =
+    const [backdrop, track, progress, dotInactive, dotActive, wifiInactive, wifiActive, wifiDrop, plane, bolt] =
       container.__props.layer.__props.sublayers;
-    return { track, progress, dotInactive, dotActive, wifiInactive, wifiActive, wifiDrop, plane, bolt };
+    return { backdrop, track, progress, dotInactive, dotActive, wifiInactive, wifiActive, wifiDrop, plane, bolt };
   }
 
   function getLabels(container) {
@@ -964,12 +966,12 @@ test("1. Startup scan renders DuoCluster on iPhone 17 Pro, hides stock glyphs, r
     "whenGone hide missing for DuoCluster container"
   );
 
-  // Frame centered over right cluster (302..371 => midX ~ 336.5, anchorH=13 => sz=26)
+  // Frame centered between Dynamic Island right (201+63=264) and screen right (402) => cx = 333.0, sz = 26
   const [fx, fy, fw, fh] = c.__props.frame;
   assert.equal(fw, 26);
   assert.equal(fh, 26);
-  assert.ok(Math.abs(fx + fw / 2 - 336.5) <= 1.0, `unexpected center X: ${fx + fw / 2}`);
-  assert.ok(Math.abs(fy + fh / 2 - 27.5) <= 1.0, `unexpected center Y: ${fy + fh / 2}`);
+  assert.ok(Math.abs(fx + fw / 2 - 333.0) <= 0.5, `unexpected center X: ${fx + fw / 2}`);
+  assert.ok(Math.abs(fy + fh / 2 - 26.5) <= 1.5, `unexpected center Y: ${fy + fh / 2}`);
 
   const L = h.getLayers(c);
   const LB = h.getLabels(c);
@@ -1353,7 +1355,7 @@ test("11. Control Center keep-right mode preserves left dual-SIM glyphs and keep
   const [fx, , fw] = c.__props.frame;
   const cx = fx + fw / 2;
   assert.ok(cx > 300, `ring must stay on right side, got cx=${cx}`);
-  assert.ok(Math.abs(cx - 337.0) <= 1.0, `expected cx near 337.0, got ${cx}`);
+  assert.ok(Math.abs(cx - 333.0) <= 0.5, `expected cx near 333.0, got ${cx}`);
 });
 
 test("12. Color modes support Duo Style, Duo Dynamic, and Auto adaptive coloring", () => {
@@ -1919,6 +1921,67 @@ test("22. Silent _willDismiss pre-arms live Home bar before CC(C) exits (zero 1-
   assert.ok(homeBar.stockViews.every((v) => v.__props.hidden === true), "_willDismiss must synchronously re-hide all Home stock glyphs");
   assert.equal(h.stats.setPathCalls, pathsBefore, "silent _willDismiss pre-arm must perform zero synchronous redraws");
 });
+
+test("23. Multi-device Dynamic Island auto-alignment (Right Center / Next to Island / Lock X / Live Island), clock-aligned Y, and Dark Pill backdrop", () => {
+  const h = createJinsbHarness({ numericBool: true });
+  const black = h.makeColorObj(0, 0, 0, 1);
+
+  const sbWin = h.makeViewObj(
+    "SBStatusBarWindow",
+    { frame: [0, 0, 402, 874] },
+    { safeAreaInsets: () => [62, 0, 34, 0] }
+  );
+  const homeBar = h.makeStatusBar({ battery: 84, charging: false, wifi: 3, cellularBars: 4, fgColor: black, dualSimView: true });
+  homeBar.bar.__props.window = sbWin;
+  h.state.bars.push(homeBar.bar);
+
+  // Expanded live Dynamic Island (e.g. music/recording pill: x=100..302 => live right = 302)
+  const aperture = h.makeViewObj("SBSystemApertureContainerView", { frame: [100, 11, 202, 37], window: sbWin });
+  sbWin.__methods["addSubview:"](aperture);
+  h.state.apertureViews.push(aperture);
+
+  h.start();
+
+  const cHome = h.getContainer(homeBar.fg);
+  const L = h.getLayers(cHome);
+
+  // 1) Default: Right Center + Lock Horizontal X = true -> ignores expanded aperture (302) and uses static 126pt island (right=264 -> cx=333.0)
+  const cx1 = cHome.__props.frame[0] + cHome.__props.frame[2] / 2;
+  assert.ok(Math.abs(cx1 - 333.0) < 0.1, `Right Center locked CX must be 333.0, got ${cx1}`);
+  // Clock center Y: align vertically to the left clock label's center.y
+  const clockCY = homeBar.clock.__props.frame[1] + homeBar.clock.__props.frame[3] / 2;
+  const cy1 = cHome.__props.frame[1] + cHome.__props.frame[3] / 2;
+  assert.ok(Math.abs(cy1 - clockCY) < 0.2, `vertical Y must align to left clock center.y (${clockCY}), got ${cy1}`);
+  // Default backdrop is transparent ("none")
+  assert.equal(L.backdrop.__props.hidden, true, "default Ring Backdrop must be hidden (transparent)");
+  // Never re-introduces scale(0.0001) transform on hidden native glyphs
+  assert.deepEqual([...homeBar.stockViews[0].__props.transform], [1, 0, 0, 1, 0, 0], "must NOT use scale(0.0001) transform");
+
+  // 2) Next to Dynamic Island (gap = 10pt, sz = 26 => 264 + 10 + 13 = 287.0)
+  h.setPrefs({ alignMode: "紧跟灵动岛 / Next to Dynamic Island", islandGap: 10 });
+  const cx2 = cHome.__props.frame[0] + cHome.__props.frame[2] / 2;
+  assert.ok(Math.abs(cx2 - 287.0) < 0.1, `Next to Island (gap=10) CX must be 287.0, got ${cx2}`);
+
+  // 3) Unlock Horizontal X (lockHorizontalX = false) -> follows live aperture right edge (302 + 10 + 13 = 325.0)
+  h.setPrefs({ lockHorizontalX: false });
+  const cx3 = cHome.__props.frame[0] + cHome.__props.frame[2] / 2;
+  assert.ok(Math.abs(cx3 - 325.0) < 0.1, `Unlocked Next to Island must follow live aperture right (325.0), got ${cx3}`);
+
+  // 4) offsetY adds to clock center.y
+  h.setPrefs({ offsetY: 3 });
+  const cy4 = cHome.__props.frame[1] + cHome.__props.frame[3] / 2;
+  assert.ok(Math.abs(cy4 - (clockCY + 3)) < 0.2, `offsetY=+3 must shift center.y to ${clockCY + 3}, got ${cy4}`);
+
+  // 5) Dark Pill backdrop enables L.backdrop and switches adaptive light-wallpaper foreground to crisp white
+  h.setPrefs({ ringBackdrop: "深色胶囊底 / Dark Pill" });
+  assert.equal(L.backdrop.__props.hidden, false, "Dark Pill backdrop layer must be visible");
+  assert.equal(h.rgbHex(L.dotActive.__props.fillColor), "#ffffff", "Dark Pill adaptive foreground must switch to white");
+
+  // 6) Non-regression guards: no scale(0.0001) and no private allWindowsIncludingInternalWindows API
+  assert.ok(!TWEAK_SRC.includes("allWindowsIncludingInternalWindows"), "must NOT use private allWindowsIncludingInternalWindows API");
+  assert.ok(!TWEAK_SRC.includes("0.0001"), "must NOT re-introduce scale(0.0001)");
+});
+
 
 
 

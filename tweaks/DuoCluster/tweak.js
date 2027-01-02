@@ -1,13 +1,15 @@
-// DuoCluster 1.6.11 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.7.0 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
+//   - Universal multi-device Dynamic Island / Notch auto-alignment (Right Center / Next to Island / Lock X)
+//   - Optional Dark Pill backdrop (default transparent native Duo style)
 //   - Zero CC global-toggle IPC storm: non-CC bars AND CC compact bar (C) stay showRing=1 with
 //     pixel-snapped (1/scale) convertPoint:fromView:(nil) X anchor; ONLY CC expanded bar (E) is skipped
 //   - Silent _willDismiss pre-arm on live non-CC cached refs (eliminates 1-frame CC->Home handoff flash)
 //   - Frame-0 synchronous first-mount for new live bars & cached battery state guard (zero gray-ring flash)
-//   - Multi-scene window discovery (connectedScenes + allWindowsIncludingInternalWindows) & CC->Home reuse reset
+//   - Multi-scene window discovery (connectedScenes + app.windows) & CC->Home reuse reset
 //   - Caps detached win=nil pool records by dropping references only (never writing showRing=0)
 //   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
 //   - No direct Proxy identity comparison / Map keys (uses isEqual: + DUO_TAG)
@@ -20,7 +22,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.11";
+  const VERSION = "1.7.0";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -36,7 +38,6 @@
   const ARC_END = 388.5;
   const ARC_SWEEP = 237.0;
   const BASE_RING_SIZE = 26.0;
-  const FIXED_RIGHT_CENTER_RATIO = 0.838;
   const RIGHT_REGION_RATIO = 0.52;
   const LEFT_REGION_RATIO = 0.45;
   const MAX_WALK_DEPTH = 8;
@@ -81,6 +82,7 @@
   let nextBarId = 1;
   let recordSeq = 0;
   let timerTick = 0;
+  let lastKnownClockCenterY = 0;
   let lastKnownState = {
     pct: 100,
     charging: false,
@@ -221,6 +223,14 @@
   }
 
   function readPrefs() {
+    const alignRaw = String(pref("alignMode") || "");
+    let alignMode = "right_center";
+    if (alignRaw.indexOf("Next to") >= 0 || alignRaw.indexOf("紧跟") >= 0) alignMode = "next_to_island";
+
+    const backdropRaw = String(pref("ringBackdrop") || "");
+    let ringBackdrop = "none";
+    if (backdropRaw.indexOf("Dark Pill") >= 0 || backdropRaw.indexOf("胶囊") >= 0) ringBackdrop = "dark_pill";
+
     const simRaw = String(pref("simMode") || "");
     let simMode = "primary";
     if (simRaw.indexOf("Secondary") >= 0 || simRaw.indexOf("副卡") >= 0) simMode = "secondary";
@@ -241,6 +251,10 @@
 
     const customHex = String(pref("customColor") || "FFFFFF");
     return {
+      alignMode,
+      islandGap: parseNumber("islandGap", 6, 0, 20),
+      lockHorizontalX: parseBool("lockHorizontalX", true),
+      ringBackdrop,
       ccBehavior,
       showPercent: parseBool("showPercent", true),
       showBolt: parseBool("showBolt", true),
@@ -656,6 +670,19 @@
     return lb;
   }
 
+  function makePillPath(cx, cy, pillW, pillH) {
+    const UIBezierPath = safeClass("UIBezierPath");
+    const p = safeCall(UIBezierPath, "bezierPath");
+    const r = pillH / 2.0;
+    const halfStraight = Math.max(0, pillW / 2.0 - r);
+    const leftCX = cx - halfStraight;
+    const rightCX = cx + halfStraight;
+    safeCall(p, "addArcWithCenter:radius:startAngle:endAngle:clockwise:", [rightCX, cy], r, -Math.PI / 2.0, Math.PI / 2.0, true);
+    safeCall(p, "addArcWithCenter:radius:startAngle:endAngle:clockwise:", [leftCX, cy], r, Math.PI / 2.0, (3.0 * Math.PI) / 2.0, true);
+    safeCall(p, "closePath");
+    return p;
+  }
+
   function createWidget(host) {
     const hadOrphan = removeOrphanContainers(host);
     const container = safeCall(safeClass("UIView"), "new");
@@ -670,7 +697,10 @@
     registerGone(container, "setHidden:", 1);
 
     const rootLayer = safeCall(container, "layer");
+    const backdrop = createShapeLayer(rootLayer, false);
+    safeCall(backdrop, "setHidden:", true);
     const layers = {
+      backdrop,
       track: createShapeLayer(rootLayer, true),
       progress: createShapeLayer(rootLayer, true),
       dotInactive: createShapeLayer(rootLayer, false),
@@ -705,6 +735,7 @@
       cellText,
       tKey,
       cfg.colorMode,
+      cfg.ringBackdrop,
       showPctNow ? 1 : 0,
       showBoltNow ? 1 : 0,
       cfg.showCellType ? 1 : 0,
@@ -721,8 +752,9 @@
 
     try {
       const c = makeCoord(sz);
-      const dark = isColorDark(tint);
-      const activeCol = tint || makeWhite(dark ? 0 : 1, 1);
+      const useDarkPill = cfg.ringBackdrop === "dark_pill";
+      const dark = useDarkPill && isAdaptiveColorMode() ? false : isColorDark(tint);
+      const activeCol = useDarkPill && isAdaptiveColorMode() ? makeWhite(1, 1) : tint || makeWhite(dark ? 0 : 1, 1);
       const inactiveCol = dark ? makeWhite(0, 0x38 / 255.0) : makeWhite(1, 0x55 / 255.0);
       const battCol = resolveBatteryColor(state, activeCol);
 
@@ -734,6 +766,15 @@
       const L = rec.layers;
       const LB = rec.labels;
       const UIFont = safeClass("UIFont");
+
+      if (L.backdrop) {
+        if (useDarkPill) {
+          setLayerFill(L.backdrop, makeColor(0, 0, 0, 0.72));
+          setLayerPath(L.backdrop, makePillPath(sz / 2.0, sz / 2.0, sz + 8.0, sz + 4.0));
+        } else {
+          safeCall(L.backdrop, "setHidden:", true);
+        }
+      }
 
       // 1) Battery ring & top percentage OR solo centered charging bolt
       if (!showPctNow && !showBoltNow) {
@@ -1379,6 +1420,60 @@
     return sum;
   }
 
+  function getStaticIslandRight(screenW, win) {
+    let safeTop = 0;
+    if (win && responds(win, "safeAreaInsets")) {
+      const ins = safeCall(win, "safeAreaInsets");
+      if (ins && ins.length >= 1 && Number.isFinite(Number(ins[0]))) safeTop = Number(ins[0]);
+    }
+    let islandW = 126.0; // Default Dynamic Island pill width (14 Pro / 15 / 16 / 17 series)
+    if (safeTop > 30 && safeTop < 47) {
+      islandW = 209.0; // Wide notch (iPhone X / XS / 11 / 12)
+    } else if (safeTop >= 47 && safeTop < 54) {
+      islandW = 162.0; // Narrow notch (iPhone 13 / 14)
+    }
+    return screenW / 2.0 + islandW / 2.0;
+  }
+
+  function getLiveIslandRight(screenW, fallbackRight) {
+    const classNames = ["SBSystemApertureContainerView", "_SBSystemApertureContainerView", "SBSystemApertureView"];
+    for (let c = 0; c < classNames.length; c++) {
+      let list = null;
+      try {
+        list = views(classNames[c]) || null;
+      } catch (_) {
+        list = null;
+      }
+      if (!list || !list.length) continue;
+      for (let i = 0; i < list.length; i++) {
+        const v = list[i];
+        if (!v || safeCall(v, "isHidden")) continue;
+        const alpha = Number(safeCall(v, "alpha"));
+        if (Number.isFinite(alpha) && alpha <= 0.02) continue;
+        const b = safeCall(v, "bounds");
+        if (!b || b.length < 4 || b[2] <= 40 || b[2] >= screenW - 20) continue;
+        const w = safeCall(v, "window");
+        if (!w) continue;
+        const conv = safeCall(v, "convertRect:toView:", b, w);
+        if (conv && conv.length === 4 && Number.isFinite(conv[0]) && Number.isFinite(conv[2])) {
+          const right = conv[0] + conv[2];
+          if (right > screenW * 0.52 && right < screenW - 12) return right;
+        }
+      }
+    }
+    return fallbackRight;
+  }
+
+  function computeTargetScreenX(screenW, win, sz, pxScale) {
+    const staticRight = getStaticIslandRight(screenW, win);
+    const islandRight = cfg.lockHorizontalX ? staticRight : getLiveIslandRight(screenW, staticRight);
+    const rawX =
+      cfg.alignMode === "next_to_island"
+        ? islandRight + cfg.islandGap + sz / 2.0
+        : (islandRight + screenW) / 2.0;
+    return snapPx(rawX + cfg.offsetX, pxScale);
+  }
+
   function computeLocalCenterX(host, win, screenW, screenCX, hostW, hostH) {
     // Preferred: convert fixed screen/window X directly into host's local coordinate space via convertPoint:fromView:(nil).
     // Automatically handles inset wrappers (CC(C) compact bar, Lock Screen, App splash) and transforms with pixel precision.
@@ -1492,10 +1587,10 @@
             const bounds = safeCall(rec.host, "bounds");
             const hostW = bounds && bounds[2] > 0 ? bounds[2] : screenW;
             const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
-            const screenCX = snapPx(screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX, pxScale);
+            const screenCX = computeTargetScreenX(screenW, liveWin, rec.lastSize, pxScale);
             const loc = computeLocalCenterX(rec.host, liveWin, screenW, screenCX, hostW, hostH);
             const fx = snapPx(loc.cx - rec.lastSize / 2.0, pxScale);
-            const fy = snapPx(rec.lastBaseY - cfg.offsetY - rec.lastSize / 2.0, pxScale);
+            const fy = snapPx(rec.lastBaseY + cfg.offsetY - rec.lastSize / 2.0, pxScale);
             const fk = fx.toFixed(3) + "," + fy.toFixed(3) + "," + rec.lastSize;
             if (rec.lastFrameKey !== fk) {
               rec.lastFrameKey = fk;
@@ -1551,14 +1646,15 @@
         safeCall(host, "addSubview:", rec.container);
       }
 
-      // Uniform screen-absolute X coordinate conversion using UIScreen.mainScreen.bounds.width + convertPoint:fromView:(nil).
+      // Universal multi-device screen-absolute X coordinate conversion (Dynamic Island / Notch anchor + convertPoint:fromView:(nil)).
       const screenW = getScreenWidth();
       const pxScale = getScreenScale();
+      const sz = Math.round(clamp(BASE_RING_SIZE * cfg.scale, 12.0, 64.0));
       const bounds = safeCall(host, "bounds");
       const hostW = bounds && bounds[2] > 0 ? bounds[2] : screenW;
       const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
       const win = liveWin;
-      const screenCX = snapPx(screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX, pxScale);
+      const screenCX = computeTargetScreenX(screenW, win, sz, pxScale);
       const loc = computeLocalCenterX(host, win, screenW, screenCX, hostW, hostH);
       const hostOffsetX = loc.hostOffsetX;
       const rightEdgeX = screenW * RIGHT_REGION_RATIO;
@@ -1627,16 +1723,19 @@
       const state = readStatusData(bar, ctx.stockCellText);
       const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
 
-      // Pixel-locked screen-absolute right-ear anchor (snapped to 1/scale physical pixels):
-      // eliminates the 2px rounding micro-diff between CC(C) compact bar and Home/Lock/App bar.
-      const sz = Math.round(clamp(BASE_RING_SIZE * cfg.scale, 12.0, 64.0));
-      const baseY = ctx.battRect
-        ? ctx.battRect[1] + ctx.battRect[3] / 2.0
-        : ctx.clockRect
-          ? ctx.clockRect[1] + ctx.clockRect[3] / 2.0
-          : hostH / 2.0;
+      // Align vertical Y uniformly to left clock label center.y + offsetY (cached for bars without clock, e.g. CC(C)).
+      if (ctx.clockRect) {
+        lastKnownClockCenterY = ctx.clockRect[1] + ctx.clockRect[3] / 2.0;
+      }
+      const baseY = ctx.clockRect
+        ? ctx.clockRect[1] + ctx.clockRect[3] / 2.0
+        : lastKnownClockCenterY > 0
+          ? lastKnownClockCenterY
+          : ctx.battRect
+            ? ctx.battRect[1] + ctx.battRect[3] / 2.0
+            : hostH / 2.0;
       rec.lastBaseY = baseY;
-      const cy = baseY - cfg.offsetY;
+      const cy = baseY + cfg.offsetY;
       const fx = snapPx(loc.cx - sz / 2.0, pxScale);
       const fy = snapPx(cy - sz / 2.0, pxScale);
       const frameKey = fx.toFixed(3) + "," + fy.toFixed(3) + "," + sz;
@@ -1712,12 +1811,6 @@
         if (w && !containsObj(wins, w)) wins.push(w);
       }
     };
-    try {
-      const UIWindow = safeClass("UIWindow");
-      if (UIWindow && responds(UIWindow, "allWindowsIncludingInternalWindows:onlyVisibleWindows:")) {
-        addWinList(safeCall(UIWindow, "allWindowsIncludingInternalWindows:onlyVisibleWindows:", true, false));
-      }
-    } catch (_) {}
     try {
       if (app && responds(app, "connectedScenes")) {
         const scenes = safeCall(app, "connectedScenes");

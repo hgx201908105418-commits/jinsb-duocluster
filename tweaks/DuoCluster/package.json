@@ -1,15 +1,50 @@
 {
   "id": "com.antigravity.duocluster",
   "name": "DuoCluster",
-  "version": "1.6.11",
+  "version": "1.7.0",
   "author": "Antigravity",
   "section": "Status Bar",
   "only": "bar",
-  "description": "将 iPhone Duo 的电量/网络/信号三合一状态栏移植到直板 iPhone（适配 iPhone 17 Pro / iOS 27，支持下拉控制中心展开还原原生、Duo 电量环配色、双卡、5G/LTE 与亮暗自适应）。",
+  "description": "将 iPhone Duo 的电量/网络/信号三合一状态栏移植到直板 iPhone（全机型灵动岛自动对齐、支持下拉控制中心展开还原原生、Duo 电量环配色、双卡、5G/LTE 与亮暗自适应）。",
   "prefs": [
     {
       "kind": "note",
       "title": "需 jinsb 1.0.11+（推荐 2.x）。修改设置后实时生效，关闭插件或退出 jinsb 会自动恢复原生状态栏。"
+    },
+    {
+      "key": "alignMode",
+      "title": "对齐方式 / Alignment",
+      "kind": "choice",
+      "default": "右侧居中 / Right Center",
+      "options": [
+        "右侧居中 / Right Center",
+        "紧跟灵动岛 / Next to Dynamic Island"
+      ]
+    },
+    {
+      "key": "islandGap",
+      "title": "与灵动岛间距 / Island Gap (pt)",
+      "kind": "slider",
+      "default": 6,
+      "min": 0,
+      "max": 20,
+      "step": 1
+    },
+    {
+      "key": "lockHorizontalX",
+      "title": "锁定横向位置 / Lock Horizontal X",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "ringBackdrop",
+      "title": "圆环背景 / Ring Backdrop",
+      "kind": "choice",
+      "default": "无（透明）/ None",
+      "options": [
+        "无（透明）/ None",
+        "深色胶囊底 / Dark Pill"
+      ]
     },
     {
       "key": "ccBehavior",
@@ -105,7 +140,7 @@
     },
     {
       "kind": "note",
-      "title": "Duo 风格：正常绿色、低电量模式黄色、≤20%红色，文字图标随亮暗自适应。Duo 电量变色：>50%绿、21–50%橙、≤20%红。控制中心选“展开还原原生”时复用系统原生过渡动画平滑展开完整双卡状态栏，收起无缝合并还原。"
+      "title": "全机型自动锚定灵动岛（或刘海）右缘：默认“右侧居中”自动居中于灵动岛与屏幕右缘之间，“紧跟灵动岛”按间距紧贴灵动岛右侧；开启“锁定横向位置”可避免录屏红点/音乐胶囊顶偏。Duo 风格：正常绿、低电量黄、≤20%红。"
     }
   ]
 }
