@@ -1,10 +1,11 @@
-// DuoCluster 1.6.10 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.11 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
 //   - Zero CC global-toggle IPC storm: non-CC bars AND CC compact bar (C) stay showRing=1 with
-//     the same pixel-locked convertPoint:fromView:(nil) screen anchor, while ONLY CC expanded bar (E) is skipped
+//     pixel-snapped (1/scale) convertPoint:fromView:(nil) X anchor; ONLY CC expanded bar (E) is skipped
+//   - Silent _willDismiss pre-arm on live non-CC cached refs (eliminates 1-frame CC->Home handoff flash)
 //   - Frame-0 synchronous first-mount for new live bars & cached battery state guard (zero gray-ring flash)
 //   - Multi-scene window discovery (connectedScenes + allWindowsIncludingInternalWindows) & CC->Home reuse reset
 //   - Caps detached win=nil pool records by dropping references only (never writing showRing=0)
@@ -19,7 +20,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.10";
+  const VERSION = "1.6.11";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -1288,6 +1289,22 @@
     return typeof device !== "undefined" && device.width > 0 ? device.width : 402;
   }
 
+  function getScreenScale() {
+    const UIScreen = safeClass("UIScreen");
+    if (UIScreen && responds(UIScreen, "mainScreen")) {
+      const scr = safeCall(UIScreen, "mainScreen");
+      if (scr && responds(scr, "scale")) {
+        const sc = Number(safeCall(scr, "scale"));
+        if (Number.isFinite(sc) && sc >= 1.0) return sc;
+      }
+    }
+    return 3.0;
+  }
+
+  function snapPx(v, scale) {
+    return Math.round(v * scale) / scale;
+  }
+
   function findRecordForBar(bar) {
     for (let i = 0; i < barRecords.length; i++) {
       if (equalObj(barRecords[i].bar, bar)) return barRecords[i];
@@ -1471,14 +1488,15 @@
           }
           if (hasWindow && rec.lastBaseY > 0) {
             const screenW = getScreenWidth();
+            const pxScale = getScreenScale();
             const bounds = safeCall(rec.host, "bounds");
             const hostW = bounds && bounds[2] > 0 ? bounds[2] : screenW;
             const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
-            const screenCX = screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX;
+            const screenCX = snapPx(screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX, pxScale);
             const loc = computeLocalCenterX(rec.host, liveWin, screenW, screenCX, hostW, hostH);
-            const fx = Math.round(loc.cx - rec.lastSize / 2.0);
-            const fy = Math.round(rec.lastBaseY - cfg.offsetY - rec.lastSize / 2.0);
-            const fk = fx + "," + fy + "," + rec.lastSize;
+            const fx = snapPx(loc.cx - rec.lastSize / 2.0, pxScale);
+            const fy = snapPx(rec.lastBaseY - cfg.offsetY - rec.lastSize / 2.0, pxScale);
+            const fk = fx.toFixed(3) + "," + fy.toFixed(3) + "," + rec.lastSize;
             if (rec.lastFrameKey !== fk) {
               rec.lastFrameKey = fk;
               safeCall(rec.container, "setFrame:", [fx, fy, rec.lastSize, rec.lastSize]);
@@ -1535,11 +1553,12 @@
 
       // Uniform screen-absolute X coordinate conversion using UIScreen.mainScreen.bounds.width + convertPoint:fromView:(nil).
       const screenW = getScreenWidth();
+      const pxScale = getScreenScale();
       const bounds = safeCall(host, "bounds");
       const hostW = bounds && bounds[2] > 0 ? bounds[2] : screenW;
       const hostH = bounds && bounds[3] > 0 ? bounds[3] : 54;
       const win = liveWin;
-      const screenCX = screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX;
+      const screenCX = snapPx(screenW * FIXED_RIGHT_CENTER_RATIO + cfg.offsetX, pxScale);
       const loc = computeLocalCenterX(host, win, screenW, screenCX, hostW, hostH);
       const hostOffsetX = loc.hostOffsetX;
       const rightEdgeX = screenW * RIGHT_REGION_RATIO;
@@ -1584,6 +1603,12 @@
       const hasWindow = !!win;
       const hasSuper = !!safeCall(bar, "superview");
       if (!ctx.anyVisible) {
+        // Never hide or tear down an already-active live non-CC ring during a transient CC handoff frame.
+        if (hasWindow && !rec.isCCBar && !rec.inCC && rec.lastShown === true && rec.container && !!safeCall(rec.container, "superview")) {
+          applyVisibility(rec, true, "handoff_keep_ring");
+          logBarAudit(rec, "handoff_keep_ring", false);
+          return;
+        }
         rec.hasContent = false;
         applyVisibility(rec, false, "no_glyphs");
         if (fromTimer) rec.windowless = hasWindow || hasSuper ? 0 : rec.windowless + 1;
@@ -1602,7 +1627,8 @@
       const state = readStatusData(bar, ctx.stockCellText);
       const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
 
-      // Pixel-locked screen-absolute right-ear anchor: identical X across Home, Lock Screen, App, and CC(C) compact bar.
+      // Pixel-locked screen-absolute right-ear anchor (snapped to 1/scale physical pixels):
+      // eliminates the 2px rounding micro-diff between CC(C) compact bar and Home/Lock/App bar.
       const sz = Math.round(clamp(BASE_RING_SIZE * cfg.scale, 12.0, 64.0));
       const baseY = ctx.battRect
         ? ctx.battRect[1] + ctx.battRect[3] / 2.0
@@ -1611,9 +1637,9 @@
           : hostH / 2.0;
       rec.lastBaseY = baseY;
       const cy = baseY - cfg.offsetY;
-      const fx = Math.round(loc.cx - sz / 2.0);
-      const fy = Math.round(cy - sz / 2.0);
-      const frameKey = fx + "," + fy + "," + sz;
+      const fx = snapPx(loc.cx - sz / 2.0, pxScale);
+      const fy = snapPx(cy - sz / 2.0, pxScale);
+      const frameKey = fx.toFixed(3) + "," + fy.toFixed(3) + "," + sz;
       rec.lastSize = sz;
 
       if (rec.lastFrameKey !== frameKey) {
@@ -1983,6 +2009,25 @@
     }
   });
 
+  // Silent pre-arm before CC(C) exits: quietly re-enforces nativeHidden=true + ringHidden=false on live non-CC
+  // bars (SBStatusBarWindow / Home / Lock / Switcher) using cached refs only (zero tree walks, zero redraws,
+  // zero global_flush) so the handoff frame when CC(C) disappears NEVER flashes stock Wi-Fi/Battery.
+  const hSBCCWillDismiss = installHook("SBControlCenterController", "_willDismiss", (self, orig) => {
+    const res = orig();
+    if (!active) return res;
+    const ordered = getOrderedRecords(true);
+    for (let i = 0; i < ordered.length; i++) {
+      const rec = ordered[i];
+      if (!rec || rec.isCCBar || rec.inCC || rec.expanded || !rec.container) continue;
+      if (rec.host && !equalObj(safeCall(rec.container, "superview"), rec.host)) {
+        safeCall(rec.host, "addSubview:", rec.container);
+      }
+      if (rec.host) safeCall(rec.host, "bringSubviewToFront:", rec.container);
+      applyVisibility(rec, true, "sb_cc_will_dismiss_prearm");
+    }
+    return res;
+  });
+
   onPrefs(() => {
     cfg = readPrefs();
     stateGen++;
@@ -2035,6 +2080,12 @@
       " ios=" +
       (dev.system || "?") +
       " hooks=" +
-      [hData ? "data" : "-", hFg ? "fg" : "-", hStyle ? "style" : "-", hMoveWin ? "moveWin" : "-"].join(",")
+      [
+        hData ? "data" : "-",
+        hFg ? "fg" : "-",
+        hStyle ? "style" : "-",
+        hMoveWin ? "moveWin" : "-",
+        hSBCCWillDismiss ? "willDismissPrearm" : "-",
+      ].join(",")
   );
 })();

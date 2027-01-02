@@ -1566,9 +1566,9 @@ test("16. Wider offsetX (-60pt) works and zero CC global-toggle hooks are instal
   h.setPrefs({ offsetX: -60 });
   assert.equal(cHome.__props.frame[0], baseX - 60, "offsetX = -60 must shift ring by -60pt");
 
-  // 2) Zero CC global-toggle hooks installed -> no bulk IPC storm on CC open/close
+  // 2) Zero CC global-toggle storm hooks installed; only silent _willDismiss pre-arm is present
   assert.equal(h.hooks.has("SBControlCenterController|_willPresent"), false);
-  assert.equal(h.hooks.has("SBControlCenterController|_willDismiss"), false);
+  assert.equal(h.hooks.has("SBControlCenterController|_willDismiss"), true);
   assert.equal(h.hooks.has("SBControlCenterController|_didDismiss"), false);
   assert.equal(h.hooks.has("CCUIMainViewController|setPresentationState:"), false);
   assert.equal(h.hooks.has("CCUIMainViewController|viewDidDisappear:"), false);
@@ -1869,6 +1869,57 @@ test("21. Pixel-locked convertPoint:fromView:(nil) X anchor across Home & CC(C),
   assert.equal(h.rgbHex(L.progress.__props.strokeColor), "#34c759", "new CC(C) ring must inherit cached green charging color");
   assert.equal(L.bolt.__props.hidden, false, "new CC(C) ring must inherit cached charging bolt");
 });
+
+test("22. Silent _willDismiss pre-arms live Home bar before CC(C) exits (zero 1-frame flash, zero redraws/rebuilds) and snaps @3x fractional X to 0.0px diff", () => {
+  const h = createJinsbHarness({ numericBool: true });
+
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] });
+  const homeBar = h.makeStatusBar({ battery: 90, charging: true, wifi: 3, cellularBars: 3, dualSimView: true });
+  homeBar.bar.__props.window = sbWin;
+  h.state.bars.push(homeBar.bar);
+  h.start();
+
+  const cHome = h.getContainer(homeBar.fg);
+  const homeScreenCX = cHome.__props.frame[0] + cHome.__props.frame[2] / 2;
+
+  // CC(C) compact bar nested at fractional @3x offset x = 83 + 1/3 pt (would cause 2px diff with Math.round!)
+  const fracX = 83 + 1 / 3;
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
+  const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 90, charging: true, dualSimView: true, includeStockGlyphs: false });
+  ccCompact.bar.__methods["setFrame:"]([0, 0, 303, 54]);
+  ccCompact.fg.__methods["setFrame:"]([0, 0, 303, 54]);
+  const cBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [261, 21, 27, 13] });
+  ccCompact.fg.__methods["addSubview:"](cBatt);
+  const compactWrapper = h.makeViewObj(
+    "STUIStatusBar_Wrapper",
+    { frame: [fracX, 0, 303, 54], window: ccWin },
+    { statusBar: () => ccCompact.bar, mode: () => 0 }
+  );
+  compactWrapper.__methods["addSubview:"](ccCompact.bar);
+  ccWin.__methods["addSubview:"](compactWrapper);
+  h.triggerMoveToWindow(ccCompact.bar);
+
+  const cCC = h.getContainer(ccCompact.fg);
+  const ccScreenCX = fracX + cCC.__props.frame[0] + cCC.__props.frame[2] / 2;
+  assert.ok(
+    Math.abs(ccScreenCX - homeScreenCX) < 0.01,
+    `CC(C) screen CX (${ccScreenCX}) must match Home CX (${homeScreenCX}) within 0.01pt (0px @3x)`
+  );
+
+  // Simulate iOS resetting Home bar's native Wi-Fi & Battery to hidden=false while CC was open
+  for (const sv of homeBar.stockViews) sv.__methods["setHidden:"](false);
+  cHome.__methods["setHidden:"](true);
+
+  const pathsBefore = h.stats.setPathCalls;
+  h.triggerSBCCWillDismiss();
+
+  // Synchronously pre-armed BEFORE CC(C) exits, without rebuilding container or redrawing paths!
+  assert.equal(h.getContainer(homeBar.fg), cHome, "must NOT rebuild existing Home ringView container");
+  assert.equal(cHome.__props.hidden, false, "_willDismiss must synchronously ensure Home ringView is visible");
+  assert.ok(homeBar.stockViews.every((v) => v.__props.hidden === true), "_willDismiss must synchronously re-hide all Home stock glyphs");
+  assert.equal(h.stats.setPathCalls, pathsBefore, "silent _willDismiss pre-arm must perform zero synchronous redraws");
+});
+
 
 
 
