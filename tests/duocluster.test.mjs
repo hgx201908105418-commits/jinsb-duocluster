@@ -1675,12 +1675,17 @@ test("18. Never prunes win=nil Home/Lock/Switcher bars to showRing=0, blocks isC
   assert.equal(extra4.__props.hidden, true);
   assert.equal(extra5.__props.hidden, true);
 
-  // 1) Distinguish CC(E) vs CC(C): expanded bar (E) is skipped natively; compact bar (C) gets DuoCluster ring!
+  // 1) Distinguish CC(E) vs CC(C): expanded bar (E) is skipped natively; compact bar (C) mounts container,
+  // hides its stock glyphs, and suppresses its ring while (E) is live & visible (no overlap on power button).
   assert.ok(!h.getContainer(ccExpandedBar.fg), "isCCBar=true(E) must not mount DuoCluster container");
   assert.ok(ccExpandedBar.stockViews.every((v) => v.__props.hidden === false), "isCCBar=true(E) stays native");
   const cCompact = h.getContainer(ccCompactBar.fg);
-  assert.ok(cCompact && cCompact.__props.hidden === false, "isCCBar=true(C) compact bar must show DuoCluster ring");
+  assert.ok(cCompact && cCompact.__props.hidden === true, "isCCBar=true(C) suppresses ring while CC(E) is expanded");
   assert.ok(ccCompactBar.stockViews.every((v) => v.__props.hidden === true), "isCCBar=true(C) stock glyphs hidden");
+  // When CC(E) is faded out (pull-down transition), CC(C) shows the ring immediately
+  ccExpandedBar.bar.__props.alpha = 0;
+  h.fireEveryTicks(1);
+  assert.equal(cCompact.__props.hidden, false, "isCCBar=true(C) shows DuoCluster ring when CC(E) is not expanded");
 
   // 2) Scene switch detaches homeBar (win=nil) for 20 timer ticks (100s): must NEVER prune to showRing=0!
   homeBar.bar.__props.window = null;
@@ -2051,6 +2056,54 @@ test("24. Zero horizontal shift across Home, CC(C), and Notification Center pull
   h.triggerSBCCWillDismiss();
   assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "CC(C) must inherit black foreground color on _willDismiss");
   assert.equal(h.getLabels(cCC).pct.__props.textColor.__props.r, 0, "CC(C) percentage text must switch to black on _willDismiss");
+});
+
+test("25. CC(C) ring hides when CC(E) is expanded (no power-button overlap), stays Y-locked during pull-down, and reappears on _willDismiss", () => {
+  const h = createJinsbHarness({ numericBool: true });
+  const white = h.makeColorObj(1, 1, 1, 1);
+  const black = h.makeColorObj(0, 0, 0, 1);
+
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
+  const appBar = h.makeStatusBar({ battery: 88, charging: false, wifi: 3, cellularBars: 4, fgColor: black, dualSimView: true });
+  appBar.bar.__props.window = sbWin;
+  appBar.barProps.styleTextColor = black;
+  h.state.bars.push(appBar.bar);
+  h.start();
+
+  const clockCY = appBar.clock.__props.frame[1] + appBar.clock.__props.frame[3] / 2;
+
+  // Build CC(C) compact bar inside a wrapper shifted DOWN by +24pt during pull-down transition
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
+  const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 88, charging: false, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true, includeStockGlyphs: false });
+  ccCompact.bar.__methods["setFrame:"]([0, 0, 303, 54]);
+  ccCompact.fg.__methods["setFrame:"]([0, 0, 303, 54]);
+  const cBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [261, 21, 27, 13] });
+  ccCompact.fg.__methods["addSubview:"](cBatt);
+  const ccWrap = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [83, 24, 303, 54], window: ccWin }, { statusBar: () => ccCompact.bar, mode: () => 0 });
+  ccWrap.__methods["addSubview:"](ccCompact.bar);
+  ccWin.__methods["addSubview:"](ccWrap);
+
+  // Pull-down start: CC(C) attaches -> ring MUST be visible and locked at local clockCY (NOT shifted up by -24pt!)
+  h.triggerMoveToWindow(ccCompact.bar);
+  const cCC = h.getContainer(ccCompact.fg);
+  assert.ok(cCC && cCC.__props.hidden === false, "CC(C) ring must be visible during initial pull-down");
+  const ccLocalCY = cCC.__props.frame[1] + cCC.__props.frame[3] / 2;
+  assert.ok(Math.abs(ccLocalCY - clockCY) < 0.2, `CC(C) local center.y (${ccLocalCY}) must stay locked to clockCY (${clockCY}) during pull-down, never float up`);
+
+  // CC expands: CC(E) expanded bar becomes live & visible in SBControlCenterWindow -> CC(C) ring MUST hide (no overlap on power button!)
+  const ccExpanded = h.makeStatusBar({ hasWindow: false, battery: 88, charging: false, fgColor: white, dualSimView: true, includeStockGlyphs: false });
+  const expWrap = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [24, 0, 354, 54], window: ccWin }, { statusBar: () => ccExpanded.bar, mode: () => 1 });
+  expWrap.__methods["addSubview:"](ccExpanded.bar);
+  ccWin.__methods["addSubview:"](expWrap);
+  h.triggerMoveToWindow(ccExpanded.bar);
+
+  assert.equal(cCC.__props.hidden, true, "CC(C) ring MUST hide when CC(E) expanded bar is live so it never overlaps the power button");
+  assert.equal(cBatt.__props.hidden, true, "CC(C) native battery must stay hidden while CC is expanded");
+
+  // User starts dismissing CC -> CC(C) ring immediately reappears with inherited black foreground color!
+  h.triggerSBCCWillDismiss();
+  assert.equal(cCC.__props.hidden, false, "CC(C) ring must reappear on _willDismiss for smooth exit");
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "CC(C) must inherit underlying App black tint on _willDismiss");
 });
 
 

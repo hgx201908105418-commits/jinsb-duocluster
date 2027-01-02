@@ -22,7 +22,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.7.1";
+  const VERSION = "1.7.2";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -83,7 +83,7 @@
   let recordSeq = 0;
   let timerTick = 0;
   let lastKnownClockCenterY = 0;
-  let lastKnownClockScreenY = 0;
+  let ccDismissing = false;
   let lastKnownState = {
     pct: 100,
     charging: false,
@@ -1193,12 +1193,42 @@
     return out;
   }
 
+  function isCCExpandedBarLive() {
+    if (cfg.ccBehavior !== "expand" || ccDismissing) return false;
+    for (let i = 0; i < barRecords.length; i++) {
+      const r = barRecords[i];
+      if (!r || !r.expanded) continue;
+      const w = safeCall(r.bar, "window");
+      if (!w || safeCall(w, "isHidden") || safeCall(r.bar, "isHidden")) continue;
+      const wa = Number(safeCall(w, "alpha"));
+      const ba = Number(safeCall(r.bar, "alpha"));
+      if ((!Number.isFinite(wa) || wa > 0.05) && (!Number.isFinite(ba) || ba > 0.05)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function shouldSuppressCCCompactRing(rec) {
+    return !!(rec && (rec.isCCBar || rec.inCC) && !rec.expanded && isCCExpandedBarLive());
+  }
+
+  function syncCCCompactForExpandedState(reason) {
+    for (let i = 0; i < barRecords.length; i++) {
+      const r = barRecords[i];
+      if (!r || !(r.isCCBar || r.inCC) || r.expanded || !r.container) continue;
+      applyVisibility(r, computeShowRing(r), reason || "cc_expanded_sync");
+    }
+  }
+
   function applyVisibility(rec, showRing, reason) {
     if (!rec) return;
     // Hard guard: NEVER take over Control Center's expanded status bar (isCCBar=true(E)) in expand mode.
     const wantRing = rec.expanded && cfg.ccBehavior === "expand" ? false : !!showRing;
+    // When CC is fully expanded ((E) bar is live & visible), hide (C) compact ring so it NEVER overlaps the power button.
+    const suppressCCCompact = wantRing && shouldSuppressCCCompactRing(rec);
     if (rec.container) {
-      const wantContainerHidden = !wantRing;
+      const wantContainerHidden = !wantRing || suppressCCCompact;
       if (!!safeCall(rec.container, "isHidden") !== wantContainerHidden) {
         safeCall(rec.container, "setHidden:", wantContainerHidden);
       }
@@ -1210,8 +1240,9 @@
         safeCall(v, "setHidden:", wantRing);
       }
     }
-    if (rec.lastShown !== wantRing) {
-      rec.lastShown = wantRing;
+    const effectiveShown = wantRing && !suppressCCCompact;
+    if (rec.lastShown !== effectiveShown) {
+      rec.lastShown = effectiveShown;
       try {
         log(
           LOG_PREFIX +
@@ -1220,7 +1251,7 @@
             " | bar=" +
             rec.id +
             " | showRing=" +
-            (wantRing ? 1 : 0)
+            (effectiveShown ? 1 : 0)
         );
       } catch (_) {}
     }
@@ -1499,39 +1530,47 @@
     return snapPx(rawX + cfg.offsetX, pxScale);
   }
 
-  function computeLocalCenterX(host, win, screenW, screenCX, hostW, hostH) {
-    // Preferred: convert fixed screen/window X directly into host's local coordinate space via convertPoint:fromView:(nil).
-    // Automatically handles inset wrappers (CC(C) compact bar, Lock Screen, App splash) and transforms with pixel precision.
-    if (win && responds(host, "convertPoint:fromView:")) {
-      const pt = safeCall(host, "convertPoint:fromView:", [screenCX, 0], null);
-      if (pt && pt.length >= 2 && Number.isFinite(pt[0])) {
-        return { cx: pt[0], hostOffsetX: screenCX - pt[0] };
+  // Transform-immune layout origin X relative to window (ignores live CC/NC pull-down CGAffineTransform
+  // and Display Zoom / window scale quirks that corrupt convertPoint:fromView:(nil)).
+  function computeUntransformedOffsetX(view, win, screenW) {
+    let ox = 0;
+    let cur = view;
+    for (let d = 0; d < 12 && cur; d++) {
+      if (win && equalObj(cur, win)) break;
+      const sv = safeCall(cur, "superview");
+      if (!win && !sv) break;
+      let stepX = 0;
+      const b = responds(cur, "bounds") ? safeCall(cur, "bounds") : null;
+      if (responds(cur, "center") && b && b.length >= 4 && Number.isFinite(b[2])) {
+        const c = safeCall(cur, "center");
+        if (c && c.length >= 2 && Number.isFinite(c[0])) {
+          stepX = c[0] - b[2] / 2.0;
+        }
+      } else {
+        const f = safeCall(cur, "frame");
+        if (f && f.length >= 4 && Number.isFinite(f[0])) stepX = f[0];
       }
-    }
-    let refView = win;
-    if (!refView) {
-      let cur = host;
-      for (let d = 0; d < 10; d++) {
-        const sv = safeCall(cur, "superview");
-        if (!sv) break;
-        cur = sv;
-        const tb = safeCall(cur, "bounds");
-        if (tb && tb[2] >= screenW - 2) break;
+      ox += stepX;
+      if (!win && sv) {
+        const sb = safeCall(sv, "bounds");
+        if (sb && sb[2] >= screenW - 2) break;
       }
-      if (!equalObj(cur, host)) refView = cur;
+      cur = sv;
     }
-    let hostOffsetX = 0;
-    if (refView) {
-      const conv = safeCall(host, "convertRect:toView:", [0, 0, hostW, hostH], refView);
-      if (conv && conv.length === 4 && Number.isFinite(conv[0])) hostOffsetX = conv[0];
-    }
-    return { cx: screenCX - hostOffsetX, hostOffsetX };
+    return ox;
+  }
+
+  function computeLocalCenterX(host, win, screenW, screenCX) {
+    const hostOffsetX = computeUntransformedOffsetX(host, win, screenW);
+    const hb = responds(host, "bounds") ? safeCall(host, "bounds") : null;
+    const boundsOriginX = hb && hb.length >= 4 && Number.isFinite(hb[0]) ? hb[0] : 0;
+    return { cx: screenCX - hostOffsetX + boundsOriginX, hostOffsetX };
   }
 
   // Unified zero-tree-walk repositioning whenever bar.window != nil:
-  // ALWAYS converts (targetScreenX, targetScreenY) from window/screen coordinates (nil) into
-  // ringContainer.superview's local coordinate space, and checks actual container.frame so
-  // prearm_pool coordinates or autoresizing shifts can never persist into a live window.
+  // - X: transform-immune layout offset from window -> ringContainer.superview (exact screen X without
+  //   inverting transient CC/NC pull-down transforms or window scale).
+  // - Y: strictly locked in local bar coordinates to left clock label's center.y + offsetY (never floats up).
   function repositionContainerInWindow(rec, win, reason) {
     if (!rec || !win || !rec.container || !(rec.lastSize > 0)) return false;
     const sv = safeCall(rec.container, "superview") || rec.host;
@@ -1541,27 +1580,13 @@
     const pxScale = getScreenScale();
     const sz = rec.lastSize;
     const svBounds = safeCall(sv, "bounds");
-    const hostW = svBounds && svBounds[2] > 0 ? svBounds[2] : screenW;
     const hostH = svBounds && svBounds[3] > 0 ? svBounds[3] : 54;
     const targetScreenX = computeTargetScreenX(screenW, win, sz, pxScale);
-    const fallbackLocalY = (rec.lastBaseY > 0 ? rec.lastBaseY : hostH / 2.0) + cfg.offsetY;
-    const targetScreenY = (lastKnownClockScreenY > 0 ? lastKnownClockScreenY : rec.lastBaseY > 0 ? rec.lastBaseY : hostH / 2.0) + cfg.offsetY;
-
-    let localX;
-    let localY = fallbackLocalY;
-    if (responds(sv, "convertPoint:fromView:")) {
-      const pt = safeCall(sv, "convertPoint:fromView:", [targetScreenX, targetScreenY], null);
-      if (pt && pt.length >= 2 && Number.isFinite(pt[0])) {
-        localX = pt[0];
-        if (Number.isFinite(pt[1]) && pt[1] > -sz && pt[1] < hostH + sz) {
-          localY = pt[1];
-        }
-      }
-    }
-    if (!Number.isFinite(localX)) {
-      const loc = computeLocalCenterX(sv, win, screenW, targetScreenX, hostW, hostH);
-      localX = loc.cx;
-    }
+    const loc = computeLocalCenterX(sv, win, screenW, targetScreenX);
+    const localX = loc.cx;
+    const localY =
+      (rec.lastBaseY > 0 ? rec.lastBaseY : lastKnownClockCenterY > 0 ? lastKnownClockCenterY : hostH / 2.0) +
+      cfg.offsetY;
 
     const fx = snapPx(localX - sz / 2.0, pxScale);
     const fy = snapPx(localY - sz / 2.0, pxScale);
@@ -1587,7 +1612,7 @@
     const svFrame = safeCall(sv, "frame");
     const svX = svFrame && svFrame.length >= 4 ? Number(svFrame[0]).toFixed(1) : "?";
     const winCn = getClassName(win);
-    const posSig = [winCn, barW, svX, targetScreenX.toFixed(1), localX.toFixed(1)].join("|");
+    const posSig = [winCn, barW, svX, loc.hostOffsetX.toFixed(1), targetScreenX.toFixed(1), localX.toFixed(1)].join("|");
     if (rec.lastPosLogSig !== posSig) {
       rec.lastPosLogSig = posSig;
       try {
@@ -1601,10 +1626,14 @@
             barW +
             " | superview.frame.x=" +
             svX +
+            " | hostOffsetX=" +
+            loc.hostOffsetX.toFixed(2) +
             " | targetScreenX=" +
             targetScreenX.toFixed(2) +
             " | localX=" +
             localX.toFixed(2) +
+            " | localY=" +
+            localY.toFixed(2) +
             " | reason=" +
             (reason || "reposition")
         );
@@ -1657,14 +1686,15 @@
       }
 
       // Only skip Control Center's EXPANDED status bar (isCCBar=true(E)) in expand mode.
-      // Control Center's COMPACT status bar (isCCBar=true(C)) is taken over with DuoCluster ring
-      // using the same screen-absolute anchor for seamless 120Hz pull-down / dismissal transitions.
+      // When (E) is live & visible, suppress (C) compact ring so it NEVER overlaps the power button.
       if (rec.expanded && cfg.ccBehavior === "expand") {
+        if (!liveWin) ccDismissing = false;
         restoreBarViews(rec, "cc_expanded_bar");
         if (rec.container) {
           safeCall(rec.container, "removeFromSuperview");
           rec.container = null;
         }
+        syncCCCompactForExpandedState("cc_expanded_bar");
         logBarAudit(rec, reason || "cc_expanded_bar", false);
         return;
       }
@@ -1825,15 +1855,9 @@
       const state = readStatusData(bar, ctx.stockCellText);
       const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
 
-      // Align vertical Y uniformly to left clock label center.y + offsetY (cached for bars without clock, e.g. CC(C)).
+      // Align vertical Y uniformly to left clock label center.y + offsetY (cached in local bar coords for bars without clock, e.g. CC(C)).
       if (ctx.clockRect) {
         lastKnownClockCenterY = ctx.clockRect[1] + ctx.clockRect[3] / 2.0;
-        if (win && responds(host, "convertRect:toView:")) {
-          const crWin = safeCall(host, "convertRect:toView:", ctx.clockRect, null);
-          if (crWin && crWin.length === 4 && Number.isFinite(crWin[1]) && Number.isFinite(crWin[3])) {
-            lastKnownClockScreenY = crWin[1] + crWin[3] / 2.0;
-          }
-        }
       }
       const baseY = ctx.clockRect
         ? ctx.clockRect[1] + ctx.clockRect[3] / 2.0
@@ -2195,6 +2219,12 @@
     const win = safeCall(self, "window");
     const rec = findRecordForBar(self);
     if (rec) rec.dismissInheritedColor = null;
+    if (win && isCCClassName(getClassName(win))) {
+      ccDismissing = false;
+    } else if (rec && rec.expanded && !win) {
+      ccDismissing = false;
+      syncCCCompactForExpandedState("cc_expanded_detach");
+    }
     if (rec && rec.container) {
       if (!rec.roleFinal) rec.classified = false;
       if (win) {
@@ -2240,6 +2270,7 @@
   const hSBCCWillDismiss = installHook("SBControlCenterController", "_willDismiss", (self, orig) => {
     const res = orig();
     if (!active) return res;
+    ccDismissing = true;
     const ordered = getOrderedRecords(true);
     let mainTint = null;
     for (let i = 0; i < ordered.length; i++) {
@@ -2270,6 +2301,7 @@
           renderWidget(rec, lastKnownState, mainTint, rec.lastSize);
         }
       }
+      applyVisibility(rec, computeShowRing(rec), "sb_cc_will_dismiss");
     }
     return res;
   });
