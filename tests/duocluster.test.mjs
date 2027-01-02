@@ -2179,6 +2179,71 @@ test("26. v1.7.4: CC(C) anchors to own battRect+delta (immune to wrapper animati
   assert.equal(cCC.__props.hidden, true, "new CC(E) attach on next CC open must suppress CC(C) again");
 });
 
+test("27. v1.7.5: live battView center X refresh on CC(C) width shrink (600->355) and hidden-window guard for lastKnownNonCCDark", () => {
+  const h = createJinsbHarness({ numericBool: true });
+  const white = h.makeColorObj(1, 1, 1, 1);
+  const black = h.makeColorObj(0, 0, 0, 1);
+
+  // 1) Visible light-App bar (black) establishes lastKnownNonCCDark = true and lastKnownBattAnchorDeltaX
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
+  const appBar = h.makeStatusBar({ battery: 80, charging: false, wifi: 3, cellularBars: 4, fgColor: black, dualSimView: true });
+  appBar.bar.__props.window = sbWin;
+  appBar.barProps.styleTextColor = black;
+
+  // 2) Hidden white HomeScreenWindow bar (hidden=true) must NEVER pollute lastKnownNonCCDark!
+  const hiddenHomeWin = h.makeViewObj("SBHomeScreenWindow", { frame: [0, 0, 402, 874], hidden: true });
+  const hiddenHomeBar = h.makeStatusBar({ battery: 80, charging: false, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true });
+  hiddenHomeBar.bar.__props.window = hiddenHomeWin;
+  hiddenHomeBar.barProps.styleTextColor = white;
+
+  h.state.bars.push(appBar.bar, hiddenHomeBar.bar);
+  h.start();
+
+  const cApp = h.getContainer(appBar.fg);
+  const appLocalCX = cApp.__props.frame[0] + cApp.__props.frame[2] / 2;
+  const expectedDelta = appLocalCX - (344 + 27 / 2);
+
+  // Trigger fg_color(white) on the hidden Home bar -> must NOT flip lastKnownNonCCDark to false
+  h.triggerFgColor(hiddenHomeBar.bar, white);
+  h.fireAfterTimers();
+
+  // 3) CC(C) initially mounted at wide width=600 with cBatt at x=520
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
+  const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 80, charging: false, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true, includeStockGlyphs: false });
+  ccCompact.bar.__methods["setFrame:"]([0, 0, 600, 54]);
+  ccCompact.fg.__methods["setFrame:"]([0, 0, 600, 54]);
+  const cBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [520, 21, 27, 13] });
+  ccCompact.fg.__methods["addSubview:"](cBatt);
+  const ccWrap = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [-198, 0, 600, 54], window: ccWin }, { statusBar: () => ccCompact.bar, mode: () => 0 });
+  ccWrap.__methods["addSubview:"](ccCompact.bar);
+  ccWin.__methods["addSubview:"](ccWrap);
+  h.triggerMoveToWindow(ccCompact.bar);
+
+  const cCC = h.getContainer(ccCompact.fg);
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "hidden white Home window must NOT pollute lastKnownNonCCDark");
+
+  // Simulate iOS shrinking CC(C) from width=600 to width=355 (cBatt moves from x=520 to x=275) without full rescan
+  ccCompact.bar.__methods["setFrame:"]([0, 0, 355, 54]);
+  ccCompact.fg.__methods["setFrame:"]([0, 0, 355, 54]);
+  cBatt.__methods["setFrame:"]([275, 21, 27, 13]);
+
+  // Also hide appBar's window temporarily so ALL non-CC windows are hidden during _willDismiss -> must fall back to cached lastKnownNonCCDark=true!
+  sbWin.__props.hidden = true;
+  h.triggerSBCCWillDismiss();
+
+  const ccLocalCXAfterShrink = cCC.__props.frame[0] + cCC.__props.frame[2] / 2;
+  const expectedAfterShrink = 275 + 27 / 2 + expectedDelta;
+  assert.ok(
+    Math.abs(ccLocalCXAfterShrink - expectedAfterShrink) < 0.25,
+    `repositionContainerInWindow must live-refresh rec.battView X (${ccLocalCXAfterShrink} vs ${expectedAfterShrink}) after 600->355 shrink`
+  );
+  assert.equal(
+    h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor),
+    "#000000",
+    "when all non-CC windows are hidden on _willDismiss, must fall back to cached lastKnownNonCCDark (black)"
+  );
+});
+
 
 
 

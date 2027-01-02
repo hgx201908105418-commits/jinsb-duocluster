@@ -22,7 +22,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.7.4";
+  const VERSION = "1.7.5";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -360,6 +360,14 @@
     return null;
   }
 
+  function isBarAndWindowVisible(bar, win) {
+    if (!bar || !win) return false;
+    if (safeCall(win, "isHidden") || safeCall(bar, "isHidden")) return false;
+    const wa = Number(safeCall(win, "alpha"));
+    const ba = Number(safeCall(bar, "alpha"));
+    return (!Number.isFinite(wa) || wa > 0.01) && (!Number.isFinite(ba) || ba > 0.01);
+  }
+
   function resolveTint(bar, sigColor, rightLblColor, anyLblColor, rec) {
     if (cfg.colorMode === "white") return makeWhite(1, 1);
     if (cfg.colorMode === "black") return makeWhite(0, 1);
@@ -391,7 +399,14 @@
       anyLblColor ||
       makeWhite(1, 1);
     const curWin = safeCall(bar, "window");
-    if (rec && !rec.isCCBar && !rec.inCC && curWin && !isCCClassName(getClassName(curWin))) {
+    if (
+      rec &&
+      !rec.isCCBar &&
+      !rec.inCC &&
+      curWin &&
+      !isCCClassName(getClassName(curWin)) &&
+      isBarAndWindowVisible(bar, curWin)
+    ) {
       lastKnownNonCCDark = isColorDark(resolved);
     }
     return resolved;
@@ -1140,7 +1155,10 @@
             ctx.anyVisible = true;
             ctx.cluster = unionRect(ctx.cluster, r);
             if (cn.indexOf("BatteryView") >= 0 && r[3] > 1.0) {
-              if (!ctx.battRect || r[3] < ctx.battRect[3]) ctx.battRect = r;
+              if (!ctx.battRect || r[3] < ctx.battRect[3]) {
+                ctx.battRect = r;
+                ctx.battView = sub;
+              }
             }
             const parentRegion = safeCall(sub, "superview");
             if (parentRegion && !containsObj(ctx.regionViews, parentRegion)) {
@@ -1442,6 +1460,7 @@
       hiddenViews: [],
       regionViews: [],
       cellLabelView: null,
+      battView: null,
       lastRenderKey: "",
       lastFrameKey: "",
       lastSize: 0,
@@ -1605,6 +1624,17 @@
     const svBounds = safeCall(sv, "bounds");
     const hostH = svBounds && svBounds[3] > 0 ? svBounds[3] : 54;
     const targetScreenX = computeTargetScreenX(screenW, win, sz, pxScale);
+    if (rec.battView) {
+      const bsv = safeCall(rec.battView, "superview");
+      if (bsv) {
+        const bf = safeCall(rec.battView, "frame");
+        if (bf && bf.length === 4 && bf[2] > 1.0) {
+          const br = safeCall(bsv, "convertRect:toView:", bf, sv);
+          const rect = br && br.length === 4 && Number.isFinite(br[0]) && Number.isFinite(br[2]) ? br : bf;
+          rec.lastBattCenterX = rect[0] + rect[2] / 2.0;
+        }
+      }
+    }
     const isCCCompact = !!(rec.isCCBar && !rec.expanded);
     let localX;
     let hostOffsetX = 0;
@@ -1833,6 +1863,7 @@
         hasLeftSignal: false,
         cluster: null,
         battRect: null,
+        battView: null,
         clockRect: null,
         sigColor: null,
         rightLblColor: null,
@@ -1844,6 +1875,7 @@
       walkHost(host, host, rec, hostOffsetX, leftEdgeX, rightEdgeX, ctx, 0);
       if (ctx.anyVisible) rec.hadOrphan = false;
       rec.cellLabelView = ctx.cellLabelView;
+      rec.battView = ctx.battView;
       rec.regionViews = ctx.regionViews;
       const postSubs = safeCall(host, "subviews");
       rec.lastSubCount = postSubs ? postSubs.length : -1;
@@ -2243,7 +2275,7 @@
         applyVisibility(rec, computeShowRing(rec), "fg_inline");
       }
       if (color && isAdaptiveColorMode()) {
-        if (!rec.isCCBar && !rec.inCC && win && !isCCClassName(getClassName(win))) {
+        if (!rec.isCCBar && !rec.inCC && win && !isCCClassName(getClassName(win)) && isBarAndWindowVisible(self, win)) {
           lastKnownNonCCDark = isColorDark(color);
         }
         scheduleColorSync(self, color, false);
@@ -2337,7 +2369,7 @@
       const rec = ordered[i];
       if (!rec || rec.isCCBar || rec.inCC || rec.expanded || !rec.container) continue;
       const win = safeCall(rec.bar, "window");
-      if (!mainTint) {
+      if (!mainTint && win && isBarAndWindowVisible(rec.bar, win)) {
         const barStyle = readBarStyleColor(rec.bar);
         if (barStyle) rec.cachedStyleTextColor = barStyle;
         const barFg = responds(rec.bar, "foregroundColor") ? safeCall(rec.bar, "foregroundColor") : null;
