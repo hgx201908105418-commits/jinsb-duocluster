@@ -1,13 +1,12 @@
-// DuoCluster 1.6.12 — jinsb 2.x SpringBoard script tweak.
+// DuoCluster 1.6.11 — jinsb 2.x SpringBoard script tweak.
 // Ports the iPhone Duo 3-in-1 status cluster (battery ring + percentage/bolt,
 // center Wi-Fi / 5G·LTE / airplane indicator, bottom 4 cellular dots) to bar iPhones.
 // Built strictly for jinsb's Script.m Objective-C bridge:
 //   - Zero high-frequency UIKit hooks (no layoutSubviews / applyStyleAttributes:)
 //   - Zero CC global-toggle IPC storm: non-CC bars AND CC compact bar (C) stay showRing=1 with
 //     pixel-snapped (1/scale) convertPoint:fromView:(nil) X anchor; ONLY CC expanded bar (E) is skipped
-//   - Dual-lock native hiding (hidden=YES + transform=scale(0.0001)) eliminates 1-frame CC handoff flash
-//   - Frame-0 synchronous first-mount (!rec || !container || !hasContent) across didMoveToWindow/fg/data
-//   - Silent _willDismiss pre-arm on live non-CC cached refs & cached battery state guard (zero gray-ring flash)
+//   - Silent _willDismiss pre-arm on live non-CC cached refs (eliminates 1-frame CC->Home handoff flash)
+//   - Frame-0 synchronous first-mount for new live bars & cached battery state guard (zero gray-ring flash)
 //   - Multi-scene window discovery (connectedScenes + allWindowsIncludingInternalWindows) & CC->Home reuse reset
 //   - Caps detached win=nil pool records by dropping references only (never writing showRing=0)
 //   - Single exclusive applyVisibility(rec, showRing, reason) enforcing ringHidden !== nativeHidden
@@ -21,11 +20,9 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.6.12";
+  const VERSION = "1.6.11";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
-  const HIDE_TRANSFORM = [0.0001, 0, 0, 0.0001, 0, 0];
-  const IDENTITY_TRANSFORM = [1, 0, 0, 1, 0, 0];
   const DESIGN_SIZE = 436.0;
   const DESIGN_CX = 237.0;
   const DESIGN_CY = 211.0;
@@ -1082,7 +1079,6 @@
             if (!mine) {
               rec.hiddenViews.push(sub);
               registerGone(sub, "setHidden:", 0);
-              registerGone(sub, "setTransform:", IDENTITY_TRANSFORM);
             }
           }
         }
@@ -1147,20 +1143,11 @@
         safeCall(rec.container, "setHidden:", wantContainerHidden);
       }
     }
-    const targetTx = wantRing ? HIDE_TRANSFORM : IDENTITY_TRANSFORM;
     for (let i = 0; i < rec.hiddenViews.length; i++) {
       const v = rec.hiddenViews[i];
       if (!v) continue;
       if (!!safeCall(v, "isHidden") !== wantRing) {
         safeCall(v, "setHidden:", wantRing);
-      }
-      // Dual-lock with scale(0.0001, 0.0001) while hidden (restored to identity when showing stock):
-      // prevents 1-frame native Wi-Fi / Battery flash if iOS resets hidden=NO during CC dismissal handoff.
-      const curTx = safeCall(v, "transform");
-      const curA = curTx && curTx.length >= 4 ? Number(curTx[0]) : NaN;
-      const needTx = wantRing ? !(curA > 0 && curA < 0.01) : !(Math.abs(curA - 1) < 0.01);
-      if (needTx) {
-        safeCall(v, "setTransform:", targetTx);
       }
     }
     if (rec.lastShown !== wantRing) {
@@ -1936,19 +1923,10 @@
     orig();
     if (!active) return;
     const rec = findRecordForBar(self);
-    if (rec && rec.container && rec.hasContent) {
-      if (rec.hiddenViews.length > 0) {
-        applyVisibility(rec, computeShowRing(rec), "data_inline");
-      }
-      scheduleBarSync(self, false, false);
-      return;
+    if (rec && rec.hiddenViews.length > 0) {
+      applyVisibility(rec, computeShowRing(rec), "data_inline");
     }
-    // Brand-new or unpopulated live bar (e.g. CC(C) compact bar receiving its first data): mount synchronously on frame 0!
-    if (safeCall(self, "window") && !(rec && rec.expanded && cfg.ccBehavior === "expand")) {
-      syncBar(self, false, true, "data_new_inline");
-    } else {
-      scheduleBarSync(self, false, true);
-    }
+    scheduleBarSync(self, false, !rec || !rec.container);
   });
 
   const hStyle = installHook("STUIStatusBar", "_updateStyleAttributes", (self, orig) => {
@@ -1958,7 +1936,7 @@
     if (rec && rec.hiddenViews.length > 0) {
       applyVisibility(rec, computeShowRing(rec), "style_inline");
     }
-    const isNew = !rec || !rec.container || !rec.hasContent;
+    const isNew = !rec || !rec.container;
     if (isNew || isAdaptiveColorMode()) {
       scheduleBarSync(self, isAdaptiveColorMode(), isNew);
     }
@@ -1968,7 +1946,7 @@
     orig();
     if (!active) return;
     const rec = findRecordForBar(self);
-    if (rec && rec.container && rec.hasContent) {
+    if (rec && rec.container) {
       if (rec.hiddenViews.length > 0) {
         applyVisibility(rec, computeShowRing(rec), "fg_inline");
       }
@@ -1977,8 +1955,8 @@
       }
       return;
     }
-    // Brand-new or unpopulated live bar (e.g. newly spawned CC(C) compact bar): hide native glyphs & mount cached-state ring on frame 0!
-    if (safeCall(self, "window") && !(rec && rec.expanded && cfg.ccBehavior === "expand")) {
+    // Brand-new live bar (e.g. newly spawned CC(C) compact bar): hide native glyphs & mount cached-state ring on frame 0!
+    if (safeCall(self, "window")) {
       const fresh = getOrCreateRecord(self);
       if (color && isAdaptiveColorMode()) fresh.styleColor = color;
       syncBar(self, false, true, "fg_new_inline");
@@ -1995,7 +1973,7 @@
     if (!active) return;
     const win = safeCall(self, "window");
     const rec = findRecordForBar(self);
-    if (rec && rec.container && rec.hasContent) {
+    if (rec && rec.container) {
       if (!rec.roleFinal) rec.classified = false;
       if (win) {
         if (isCCClassName(getClassName(win))) {
@@ -2016,7 +1994,7 @@
       scheduleBarSync(self, false, true);
       return;
     }
-    // Brand-new or unpopulated live bar (or CC(E) bar moving back into a non-CC window): mount synchronously on frame 0!
+    // Brand-new live bar (or CC(E) bar moving back into a non-CC window): mount synchronously on frame 0 to prevent 1-2 frame flash!
     if (win) {
       if (rec && !isCCClassName(getClassName(win)) && (rec.isCCBar || rec.inCC)) {
         rec.inCC = false;
