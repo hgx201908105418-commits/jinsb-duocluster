@@ -1920,6 +1920,69 @@ test("22. Silent _willDismiss pre-arms live Home bar before CC(C) exits (zero 1-
   assert.equal(h.stats.setPathCalls, pathsBefore, "silent _willDismiss pre-arm must perform zero synchronous redraws");
 });
 
+test("23. Twitch A & B guards: empty-on-attach CC(C) bar mounts synchronously on first data, and hidden native glyphs dual-lock transform=scale(0.0001) & restore identity", () => {
+  const h = createJinsbHarness({ numericBool: true });
+
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] });
+  const homeBar = h.makeStatusBar({ battery: 82, charging: true, wifi: 3, cellularBars: 3, dualSimView: true });
+  homeBar.bar.__props.window = sbWin;
+  h.state.bars.push(homeBar.bar);
+  h.start();
+
+  // Twitch B: hidden native glyphs must have BOTH hidden=true AND transform=scale(0.0001, 0.0001) + whenGone identity
+  for (const sv of homeBar.stockViews) {
+    assert.equal(sv.__props.hidden, true);
+    assert.deepEqual([...sv.__props.transform], [0.0001, 0, 0, 0.0001, 0, 0], `native ${sv.__class} must lock transform=scale(0.0001)`);
+    assert.ok(
+      h.goneCalls.some((g) => g.oid === sv.__oid && g.sel === "setTransform:" && g.arg[0] === 1 && g.arg[3] === 1),
+      `whenGone identity transform restore missing for ${sv.__class}`
+    );
+  }
+
+  // Simulate iOS flipping native hidden=false during CC dismissal handoff: transform STILL keeps them 0px invisible!
+  homeBar.stockViews[0].__methods["setHidden:"](false);
+  assert.deepEqual([...homeBar.stockViews[0].__props.transform], [0.0001, 0, 0, 0.0001, 0, 0]);
+
+  // Twitch A: CC(C) bar attaches via didMoveToWindow while empty (no_glyphs), then gets glyphs + _updateWithAggregatedData:
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
+  const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 0, dualSimView: true, includeStockGlyphs: false });
+  ccCompact.bar.__methods["setFrame:"]([0, 0, 303, 54]);
+  ccCompact.fg.__methods["setFrame:"]([0, 0, 303, 54]);
+  const wrapper = h.makeViewObj(
+    "STUIStatusBar_Wrapper",
+    { frame: [83, 0, 303, 54], window: ccWin },
+    { statusBar: () => ccCompact.bar, mode: () => 0 }
+  );
+  wrapper.__methods["addSubview:"](ccCompact.bar);
+  ccWin.__methods["addSubview:"](wrapper);
+
+  // Step 1: didMoveToWindow while empty -> creates container with hasContent=false
+  h.triggerMoveToWindow(ccCompact.bar);
+  const cCC = h.getContainer(ccCompact.fg);
+  assert.ok(cCC && cCC.__props.hidden === true, "empty bar starts hidden until glyphs arrive");
+
+  // Step 2: glyphs added & _updateWithAggregatedData: fires -> MUST mount synchronously BEFORE fireAfterTimers()!
+  const cWifi = h.makeViewObj("STUIStatusBarWifiSignalView", { frame: [241, 21, 16, 13] });
+  const cBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [261, 21, 27, 13] });
+  ccCompact.fg.__methods["addSubview:"](cWifi);
+  ccCompact.fg.__methods["addSubview:"](cBatt);
+  h.triggerDataUpdate(ccCompact.bar);
+
+  assert.equal(cCC.__props.hidden, false, "CC(C) bar must show ring synchronously on first data_update (zero 1-2 frame blank gap)");
+  assert.equal(cWifi.__props.hidden, true);
+  assert.equal(cBatt.__props.hidden, true);
+  assert.deepEqual([...cWifi.__props.transform], [0.0001, 0, 0, 0.0001, 0, 0]);
+  assert.deepEqual([...cBatt.__props.transform], [0.0001, 0, 0, 0.0001, 0, 0]);
+
+  // Turning tweak off restores identity transform & hidden=false cleanly
+  h.setSwitch(false);
+  for (const sv of homeBar.stockViews) {
+    assert.equal(sv.__props.hidden, false);
+    assert.deepEqual([...sv.__props.transform], [1, 0, 0, 1, 0, 0], "onSwitch(false) must restore identity transform");
+  }
+});
+
+
 
 
 
