@@ -22,7 +22,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.7.3";
+  const VERSION = "1.7.4";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -83,6 +83,8 @@
   let recordSeq = 0;
   let timerTick = 0;
   let lastKnownClockCenterY = 0;
+  let lastKnownBattAnchorDeltaX = null;
+  let lastKnownNonCCDark = false;
   let ccDismissing = false;
   let lastKnownState = {
     pct: 100,
@@ -365,6 +367,10 @@
       const rgba = cfg.customRGBA;
       return makeColor(rgba[0], rgba[1], rgba[2], rgba[3]);
     }
+    // Control Center compact bar (C): ignore SBControlCenterWindow's hardcoded white and follow underlying non-CC dark/light state.
+    if (rec && (rec.isCCBar || rec.inCC) && !rec.expanded) {
+      return makeWhite(lastKnownNonCCDark ? 0 : 1, 1);
+    }
     if (rec && rec.dismissInheritedColor) return rec.dismissInheritedColor;
     // Per-bar independent styleAttributes().textColor cache (never shared globally across bars).
     const barStyle = readBarStyleColor(bar);
@@ -375,7 +381,7 @@
       rec.cachedStyleTextColor = barStyle;
     }
     const barFg = responds(bar, "foregroundColor") ? safeCall(bar, "foregroundColor") : null;
-    return (
+    const resolved =
       (rec && rec.styleColor) ||
       barStyle ||
       barFg ||
@@ -383,8 +389,12 @@
       sigColor ||
       rightLblColor ||
       anyLblColor ||
-      makeWhite(1, 1)
-    );
+      makeWhite(1, 1);
+    const curWin = safeCall(bar, "window");
+    if (rec && !rec.isCCBar && !rec.inCC && curWin && !isCCClassName(getClassName(curWin))) {
+      lastKnownNonCCDark = isColorDark(resolved);
+    }
+    return resolved;
   }
 
   function isAdaptiveColorMode() {
@@ -1193,6 +1203,14 @@
     return out;
   }
 
+  function hasAnyLiveExpandedBar() {
+    for (let i = 0; i < barRecords.length; i++) {
+      const r = barRecords[i];
+      if (r && r.expanded && safeCall(r.bar, "window")) return true;
+    }
+    return false;
+  }
+
   function isCCExpandedBarLive() {
     if (cfg.ccBehavior !== "expand" || ccDismissing) return false;
     for (let i = 0; i < barRecords.length; i++) {
@@ -1428,6 +1446,7 @@
       lastFrameKey: "",
       lastSize: 0,
       lastBaseY: 0,
+      lastBattCenterX: 0,
       lastSubCount: -1,
       lastRegionSubSum: -1,
       styleColor: null,
@@ -1586,8 +1605,21 @@
     const svBounds = safeCall(sv, "bounds");
     const hostH = svBounds && svBounds[3] > 0 ? svBounds[3] : 54;
     const targetScreenX = computeTargetScreenX(screenW, win, sz, pxScale);
-    const loc = computeLocalCenterX(sv, win, screenW, targetScreenX);
-    const localX = loc.cx;
+    const isCCCompact = !!(rec.isCCBar && !rec.expanded);
+    let localX;
+    let hostOffsetX = 0;
+    if (isCCCompact && rec.lastBattCenterX > 0 && lastKnownBattAnchorDeltaX !== null) {
+      // Bypass targetScreenX - hostOffsetX completely: anchor directly to CC(C)'s own native battery center + delta.
+      localX = rec.lastBattCenterX + lastKnownBattAnchorDeltaX;
+      hostOffsetX = targetScreenX - localX;
+    } else {
+      const loc = computeLocalCenterX(sv, win, screenW, targetScreenX);
+      localX = loc.cx;
+      hostOffsetX = loc.hostOffsetX;
+      if (!rec.isCCBar && !rec.inCC && rec.lastBattCenterX > 0 && Number.isFinite(localX)) {
+        lastKnownBattAnchorDeltaX = localX - rec.lastBattCenterX;
+      }
+    }
     const localY =
       (rec.lastBaseY > 0 ? rec.lastBaseY : lastKnownClockCenterY > 0 ? lastKnownClockCenterY : hostH / 2.0) +
       cfg.offsetY;
@@ -1616,7 +1648,7 @@
     const svFrame = safeCall(sv, "frame");
     const svX = svFrame && svFrame.length >= 4 ? Number(svFrame[0]).toFixed(1) : "?";
     const winCn = getClassName(win);
-    const posSig = [winCn, barW, svX, loc.hostOffsetX.toFixed(1), targetScreenX.toFixed(1), localX.toFixed(1)].join("|");
+    const posSig = [winCn, barW, svX, hostOffsetX.toFixed(1), targetScreenX.toFixed(1), localX.toFixed(1)].join("|");
     if (rec.lastPosLogSig !== posSig) {
       rec.lastPosLogSig = posSig;
       try {
@@ -1631,7 +1663,7 @@
             " | superview.frame.x=" +
             svX +
             " | hostOffsetX=" +
-            loc.hostOffsetX.toFixed(2) +
+            hostOffsetX.toFixed(2) +
             " | targetScreenX=" +
             targetScreenX.toFixed(2) +
             " | localX=" +
@@ -1692,7 +1724,7 @@
       // Only skip Control Center's EXPANDED status bar (isCCBar=true(E)) in expand mode.
       // When (E) is live & visible, suppress (C) compact ring so it NEVER overlaps the power button.
       if (rec.expanded && cfg.ccBehavior === "expand") {
-        if (!liveWin) ccDismissing = false;
+        if (ccDismissing && !hasAnyLiveExpandedBar()) ccDismissing = false;
         restoreBarViews(rec, "cc_expanded_bar");
         if (rec.container) {
           safeCall(rec.container, "removeFromSuperview");
@@ -1863,6 +1895,9 @@
       if (ctx.clockRect) {
         lastKnownClockCenterY = ctx.clockRect[1] + ctx.clockRect[3] / 2.0;
       }
+      if (ctx.battRect) {
+        rec.lastBattCenterX = ctx.battRect[0] + ctx.battRect[2] / 2.0;
+      }
       const baseY = ctx.battRect
         ? ctx.battRect[1] + ctx.battRect[3] / 2.0
         : ctx.clockRect
@@ -1879,7 +1914,14 @@
       } else {
         rec.positionedInWin = false;
         const cy = baseY + cfg.offsetY;
-        const fx = snapPx(loc.cx - sz / 2.0, pxScale);
+        const isCCCompact = !!(rec.isCCBar && !rec.expanded);
+        let preLocalX = loc.cx;
+        if (isCCCompact && rec.lastBattCenterX > 0 && lastKnownBattAnchorDeltaX !== null) {
+          preLocalX = rec.lastBattCenterX + lastKnownBattAnchorDeltaX;
+        } else if (!rec.isCCBar && !rec.inCC && rec.lastBattCenterX > 0 && Number.isFinite(preLocalX)) {
+          lastKnownBattAnchorDeltaX = preLocalX - rec.lastBattCenterX;
+        }
+        const fx = snapPx(preLocalX - sz / 2.0, pxScale);
         const fy = snapPx(cy - sz / 2.0, pxScale);
         const frameKey = fx.toFixed(3) + "," + fy.toFixed(3) + "," + sz;
         if (rec.lastFrameKey !== frameKey) {
@@ -2014,6 +2056,7 @@
   }
 
   function syncAllBars(fromTimer, discoverWindows, forceFullScan, reason) {
+    if (ccDismissing && !hasAnyLiveExpandedBar()) ccDismissing = false;
     if (discoverWindows || barRecords.length === 0) {
       const discovered = discoverStatusBars();
       // Sync live (win != nil) existing records first (SBStatusBarWindow / bar=1 at front), then newly discovered, then detached.
@@ -2200,6 +2243,9 @@
         applyVisibility(rec, computeShowRing(rec), "fg_inline");
       }
       if (color && isAdaptiveColorMode()) {
+        if (!rec.isCCBar && !rec.inCC && win && !isCCClassName(getClassName(win))) {
+          lastKnownNonCCDark = isColorDark(color);
+        }
         scheduleColorSync(self, color, false);
       }
       return;
@@ -2224,11 +2270,18 @@
     const rec = findRecordForBar(self);
     if (rec) rec.dismissInheritedColor = null;
     if (win && isCCClassName(getClassName(win))) {
-      ccDismissing = false;
-      if (rec && rec.expanded) {
+      // Only clear ccDismissing when a NEW/re-attached expanded (E) bar attaches to CC window (user opened CC again).
+      const isExpandedAttach = rec
+        ? rec.classified
+          ? rec.expanded
+          : classifyBar(self).expanded
+        : classifyBar(self).expanded;
+      if (isExpandedAttach) {
+        ccDismissing = false;
         syncCCCompactForExpandedState("cc_expanded_attach");
       }
-    } else if (rec && rec.expanded && !win) {
+    } else if (!win && ccDismissing && !hasAnyLiveExpandedBar()) {
+      // Clear ccDismissing only once ALL expanded (E) bars in barRecords have detached (win == nil).
       ccDismissing = false;
       syncCCCompactForExpandedState("cc_expanded_detach");
     }
@@ -2272,8 +2325,8 @@
   });
 
   // Silent pre-arm before CC(C) exits: quietly re-enforces nativeHidden=true + ringHidden=false on live non-CC
-  // bars (SBStatusBarWindow / Home / Lock / Switcher) using cached refs only, AND inherits the underlying main
-  // status bar's foreground color onto CC(C) compact bar so light-App dismissal never flashes white text.
+  // bars (SBStatusBarWindow / Home / Lock / Switcher) using cached refs only, AND immediately refreshes CC(C)
+  // compact bar with lastKnownNonCCDark so light-App dismissal never flashes white text.
   const hSBCCWillDismiss = installHook("SBControlCenterController", "_willDismiss", (self, orig) => {
     const res = orig();
     if (!active) return res;
@@ -2289,6 +2342,7 @@
         if (barStyle) rec.cachedStyleTextColor = barStyle;
         const barFg = responds(rec.bar, "foregroundColor") ? safeCall(rec.bar, "foregroundColor") : null;
         mainTint = barStyle || barFg || rec.cachedStyleTextColor || rec.styleColor || null;
+        if (mainTint) lastKnownNonCCDark = isColorDark(mainTint);
       }
       if (rec.host && !equalObj(safeCall(rec.container, "superview"), rec.host)) {
         safeCall(rec.host, "addSubview:", rec.container);
@@ -2297,15 +2351,17 @@
       if (rec.host) safeCall(rec.host, "bringSubviewToFront:", rec.container);
       applyVisibility(rec, true, "sb_cc_will_dismiss_prearm");
     }
+    const ccTint = makeWhite(lastKnownNonCCDark ? 0 : 1, 1);
     for (let i = 0; i < ordered.length; i++) {
       const rec = ordered[i];
       if (!rec || !(rec.isCCBar || rec.inCC) || rec.expanded || !rec.container) continue;
       const win = safeCall(rec.bar, "window");
       if (win) repositionContainerInWindow(rec, win, "sb_cc_will_dismiss");
-      if (isAdaptiveColorMode() && mainTint) {
-        rec.dismissInheritedColor = mainTint;
-        if (colorKey(mainTint) !== colorKey(rec.lastRenderedTint) && rec.lastSize > 0) {
-          renderWidget(rec, lastKnownState, mainTint, rec.lastSize);
+      if (isAdaptiveColorMode() && ccTint) {
+        rec.dismissInheritedColor = ccTint;
+        const prevDark = rec.lastRenderedTint ? isColorDark(rec.lastRenderedTint) : null;
+        if (prevDark !== lastKnownNonCCDark && rec.lastSize > 0) {
+          renderWidget(rec, lastKnownState, ccTint, rec.lastSize);
         }
       }
       applyVisibility(rec, computeShowRing(rec), "sb_cc_will_dismiss");
@@ -2316,6 +2372,7 @@
   onPrefs(() => {
     cfg = readPrefs();
     stateGen++;
+    lastKnownBattAnchorDeltaX = null;
     for (let i = 0; i < barRecords.length; i++) {
       barRecords[i].lastRenderKey = "";
       barRecords[i].lastFrameKey = "";

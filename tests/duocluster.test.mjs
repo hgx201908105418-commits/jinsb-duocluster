@@ -1898,7 +1898,7 @@ test("22. Silent _willDismiss pre-arms live Home bar before CC(C) exits (zero 1-
   const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 90, charging: true, dualSimView: true, includeStockGlyphs: false });
   ccCompact.bar.__methods["setFrame:"]([0, 0, 303, 54]);
   ccCompact.fg.__methods["setFrame:"]([0, 0, 303, 54]);
-  const cBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [261, 21, 27, 13] });
+  const cBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [261 - 1 / 3, 21, 27, 13] });
   ccCompact.fg.__methods["addSubview:"](cBatt);
   const compactWrapper = h.makeViewObj(
     "STUIStatusBar_Wrapper",
@@ -2051,15 +2051,15 @@ test("24. Zero horizontal shift across Home, CC(C), and Notification Center pull
   assert.ok(posLogs.some((l) => l.includes("SBControlCenterWindow")), "must log pos line for SBControlCenterWindow");
   assert.ok(posLogs.some((l) => l.includes("SBCoverSheetWindow")), "must log pos line for SBCoverSheetWindow");
 
-  // Flush async color updates so CC(C) renders white while CC is open, while App bar stays strictly black (no global color pollution)
+  // Flush async color updates: CC(C) follows lastKnownNonCCDark (black) instead of SBControlCenterWindow's hardcoded white!
   h.fireAfterTimers();
-  assert.equal(h.rgbHex(h.getLayers(cApp).dotActive.__props.fillColor), "#000000", "App bar must remain black while CC(C) is white");
-  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#ffffff", "CC(C) renders white while CC is open");
+  assert.equal(h.rgbHex(h.getLayers(cApp).dotActive.__props.fillColor), "#000000", "App bar must remain black");
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "CC(C) must use lastKnownNonCCDark (black), never hardcoded white");
 
-  // Dismiss Control Center -> CC(C) must IMMEDIATELY inherit underlying light-App black foreground color synchronously!
+  // Dismiss Control Center -> CC(C) stays black synchronously on _willDismiss!
   h.triggerSBCCWillDismiss();
-  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "CC(C) must inherit black foreground color on _willDismiss");
-  assert.equal(h.getLabels(cCC).pct.__props.textColor.__props.r, 0, "CC(C) percentage text must switch to black on _willDismiss");
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "CC(C) must stay black on _willDismiss");
+  assert.equal(h.getLabels(cCC).pct.__props.textColor.__props.r, 0, "CC(C) percentage text must be black on _willDismiss");
 });
 
 test("25. CC(C) ring hides when CC(E) is expanded (no power-button overlap), stays Y-locked during pull-down, and reappears on _willDismiss", () => {
@@ -2110,6 +2110,73 @@ test("25. CC(C) ring hides when CC(E) is expanded (no power-button overlap), sta
   h.triggerSBCCWillDismiss();
   assert.equal(cCC.__props.hidden, false, "CC(C) ring must reappear on _willDismiss for smooth exit");
   assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "CC(C) must inherit underlying App black tint on _willDismiss");
+});
+
+test("26. v1.7.4: CC(C) anchors to own battRect+delta (immune to wrapper animation drift), uses lastKnownNonCCDark, and ccDismissing survives timer_discover while CC(E) fades out", () => {
+  const h = createJinsbHarness({ numericBool: true });
+  const white = h.makeColorObj(1, 1, 1, 1);
+  const black = h.makeColorObj(0, 0, 0, 1);
+
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
+  const appBar = h.makeStatusBar({ battery: 76, charging: false, wifi: 3, cellularBars: 4, fgColor: black, dualSimView: true });
+  appBar.bar.__props.window = sbWin;
+  appBar.barProps.styleTextColor = black;
+  h.state.bars.push(appBar.bar);
+  h.start();
+
+  // App bar battery is at [344, 21, 27, 13] (center.x = 357.5), ring cx = 333.0 => delta = -24.5
+  const cApp = h.getContainer(appBar.fg);
+  const appLocalCX = cApp.__props.frame[0] + cApp.__props.frame[2] / 2;
+
+  // Build CC(C) whose animated wrapper has drifted to frame.x = 120 (bogus animation offset),
+  // while its own native battery sits at local x = 224 (224 + 13.5 = 237.5).
+  // Expected localX = 237.5 + (-24.5) = 213.0 (completely independent of wrapper's bogus frame.x = 120!).
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
+  const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 76, charging: false, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true, includeStockGlyphs: false });
+  ccCompact.bar.__methods["setFrame:"]([0, 0, 303, 54]);
+  ccCompact.fg.__methods["setFrame:"]([0, 0, 303, 54]);
+  const cBatt = h.makeViewObj("STUIStatusBarBatteryView", { frame: [224, 21, 27, 13] });
+  ccCompact.fg.__methods["addSubview:"](cBatt);
+  const ccWrap = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [120, 0, 303, 54], window: ccWin }, { statusBar: () => ccCompact.bar, mode: () => 0 });
+  ccWrap.__methods["addSubview:"](ccCompact.bar);
+  ccWin.__methods["addSubview:"](ccWrap);
+  h.triggerMoveToWindow(ccCompact.bar);
+
+  const cCC = h.getContainer(ccCompact.fg);
+  const ccLocalCX = cCC.__props.frame[0] + cCC.__props.frame[2] / 2;
+  const expectedDelta = appLocalCX - (344 + 27 / 2);
+  const expectedCCLocalCX = 224 + 27 / 2 + expectedDelta;
+  assert.ok(Math.abs(ccLocalCX - expectedCCLocalCX) < 0.25, `CC(C) localX (${ccLocalCX}) must equal battCX + delta (${expectedCCLocalCX}), ignoring wrapper drift`);
+
+  // CC(C) immediately uses lastKnownNonCCDark (black) rather than SBControlCenterWindow's white
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "CC(C) must render black from lastKnownNonCCDark");
+
+  // CC expands -> CC(E) attaches -> CC(C) hides
+  const ccExpanded = h.makeStatusBar({ hasWindow: false, battery: 76, charging: false, fgColor: white, dualSimView: true, includeStockGlyphs: false });
+  const expWrap = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [24, 0, 354, 54], window: ccWin }, { statusBar: () => ccExpanded.bar, mode: () => 1 });
+  expWrap.__methods["addSubview:"](ccExpanded.bar);
+  ccWin.__methods["addSubview:"](expWrap);
+  h.triggerMoveToWindow(ccExpanded.bar);
+  assert.equal(cCC.__props.hidden, true, "CC(C) hides when CC(E) attaches");
+
+  // Dismiss starts -> CC(C) reappears; even if timer_discover fires while CC(E) is still fading out in ccWin, CC(C) MUST NOT be hidden!
+  h.triggerSBCCWillDismiss();
+  assert.equal(cCC.__props.hidden, false, "CC(C) reappears on _willDismiss");
+  h.fireEveryTicks(3); // triggers timer_discover while ccExpanded still has window = ccWin
+  assert.equal(cCC.__props.hidden, false, "timer_discover must NOT prematurely hide CC(C) while CC(E) is still fading out during dismissal");
+
+  // Only when CC(E) detaches (win == nil) does ccDismissing clear; a subsequent new CC(E) attach suppresses CC(C) again!
+  ccExpanded.bar.__methods["removeFromSuperview"]();
+  ccExpanded.bar.__props.window = null;
+  h.triggerMoveToWindow(ccExpanded.bar);
+
+  // Re-open CC with a new CC(E) bar -> ccDismissing cleared and CC(C) hides cleanly again
+  const ccExpanded2 = h.makeStatusBar({ hasWindow: false, battery: 76, charging: false, fgColor: white, dualSimView: true, includeStockGlyphs: false });
+  const expWrap2 = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [24, 0, 354, 54], window: ccWin }, { statusBar: () => ccExpanded2.bar, mode: () => 1 });
+  expWrap2.__methods["addSubview:"](ccExpanded2.bar);
+  ccWin.__methods["addSubview:"](expWrap2);
+  h.triggerMoveToWindow(ccExpanded2.bar);
+  assert.equal(cCC.__props.hidden, true, "new CC(E) attach on next CC open must suppress CC(C) again");
 });
 
 
