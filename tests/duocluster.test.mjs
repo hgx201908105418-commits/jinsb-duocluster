@@ -2244,6 +2244,36 @@ test("27. v1.7.5: live battView center X refresh on CC(C) width shrink (600->355
   );
 });
 
+test("28. v1.7.7: SBMainSwitcherWindow app open/close transition bars never block frame 0 synchronously (preserves native iOS app animations)", () => {
+  const h = createJinsbHarness({ numericBool: true });
+  const black = h.makeColorObj(0, 0, 0, 1);
+
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] });
+  const homeBar = h.makeStatusBar({ battery: 85, wifi: 3, cellularBars: 4, dualSimView: true });
+  homeBar.bar.__props.window = sbWin;
+  h.state.bars.push(homeBar.bar);
+  h.start();
+
+  // Simulate opening/closing an App: SpringBoard spawns a brand-new STUIStatusBar inside SBMainSwitcherWindow
+  const swWin = h.makeViewObj("SBMainSwitcherWindow", { frame: [0, 0, 402, 874] });
+  const swBar = h.makeStatusBar({ hasWindow: false, battery: 85, wifi: 3, cellularBars: 4, dualSimView: true });
+  swBar.bar.__props.window = swWin;
+
+  const pathsBefore = h.stats.setPathCalls;
+  h.triggerMoveToWindow(swBar.bar);
+  h.triggerFgColor(swBar.bar, black);
+  h.triggerStyleUpdate(swBar.bar, black);
+
+  // Zero synchronous drawing or container creation while App open/close animation is starting!
+  assert.equal(h.stats.setPathCalls, pathsBefore, "SBMainSwitcherWindow hooks must do ZERO synchronous drawing");
+  assert.equal(h.getContainer(swBar.fg), null, "SBMainSwitcherWindow bar must defer widget creation asynchronously via after()");
+
+  // Once after() flushes asynchronously, DuoCluster mounts cleanly on the switcher bar
+  h.fireAfterTimers();
+  const cSw = h.getContainer(swBar.fg);
+  assert.ok(cSw && cSw.__props.hidden === false, "deferred after() flush must mount DuoCluster on SBMainSwitcherWindow bar");
+});
+
 
 
 

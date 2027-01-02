@@ -22,7 +22,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.7.6";
+  const VERSION = "1.7.7";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -2246,7 +2246,9 @@
     if (rec && rec.container) {
       const win = safeCall(self, "window");
       if (win) {
-        repositionContainerInWindow(rec, win, "style_attr");
+        if (!rec.positionedInWin || isCCClassName(getClassName(win))) {
+          repositionContainerInWindow(rec, win, "style_attr");
+        }
       } else {
         rec.positionedInWin = false;
       }
@@ -2267,7 +2269,9 @@
     if (rec && rec.container) {
       const win = safeCall(self, "window");
       if (win) {
-        repositionContainerInWindow(rec, win, "fg_color");
+        if (!rec.positionedInWin || isCCClassName(getClassName(win))) {
+          repositionContainerInWindow(rec, win, "fg_color");
+        }
       } else {
         rec.positionedInWin = false;
       }
@@ -2282,26 +2286,29 @@
       }
       return;
     }
-    // Brand-new live bar (e.g. newly spawned CC(C) compact bar): hide native glyphs & mount cached-state ring on frame 0!
-    if (safeCall(self, "window")) {
+    // Frame-0 synchronous mount ONLY for SBControlCenterWindow (CC(C) compact bar);
+    // defer SBMainSwitcherWindow / App launch-close bars asynchronously so iOS native animations never stall.
+    const win = safeCall(self, "window");
+    if (win && isCCClassName(getClassName(win))) {
       const fresh = getOrCreateRecord(self);
       if (color && isAdaptiveColorMode()) fresh.styleColor = color;
       syncBar(self, false, true, "fg_new_inline");
     } else if (color && isAdaptiveColorMode()) {
-      scheduleColorSync(self, color, true);
+      scheduleColorSync(self, color, false);
     } else {
-      scheduleBarSync(self, false, true);
+      scheduleBarSync(self, false, false);
     }
   });
 
-  // One-shot window attachment lifecycle: catches newly attached live bars (Home/Lock/Switcher/CC(C)) on frame 0 and resets CC latch.
+  // One-shot window attachment lifecycle: catches newly attached CC(C) bars on frame 0 and defers App switcher bars asynchronously.
   const hMoveWin = installHook("STUIStatusBar", "didMoveToWindow", (self, orig) => {
     orig();
     if (!active) return;
     const win = safeCall(self, "window");
+    const winIsCC = !!(win && isCCClassName(getClassName(win)));
     const rec = findRecordForBar(self);
     if (rec) rec.dismissInheritedColor = null;
-    if (win && isCCClassName(getClassName(win))) {
+    if (winIsCC) {
       // Only clear ccDismissing when a NEW/re-attached expanded (E) bar attaches to CC window (user opened CC again).
       const isExpandedAttach = rec
         ? rec.classified
@@ -2320,7 +2327,7 @@
     if (rec && rec.container) {
       if (!rec.roleFinal) rec.classified = false;
       if (win) {
-        if (isCCClassName(getClassName(win))) {
+        if (winIsCC) {
           if (!rec.inCC) rec.classified = false;
           rec.inCC = true;
           rec.isCCBar = true;
@@ -2331,28 +2338,31 @@
           rec.classified = false;
           rec.roleFinal = false;
         }
-        repositionContainerInWindow(rec, win, "move_win");
+        if (!rec.positionedInWin || winIsCC) {
+          repositionContainerInWindow(rec, win, "move_win");
+        }
       } else {
         rec.positionedInWin = false;
       }
       if (rec.hiddenViews.length > 0) {
         applyVisibility(rec, computeShowRing(rec), "move_win_inline");
       }
-      scheduleBarSync(self, false, true);
+      scheduleBarSync(self, false, winIsCC);
       return;
     }
-    // Brand-new live bar (or CC(E) bar moving back into a non-CC window): mount synchronously on frame 0 to prevent 1-2 frame flash!
-    if (win) {
-      if (rec && !isCCClassName(getClassName(win)) && (rec.isCCBar || rec.inCC)) {
+    // Frame-0 synchronous mount ONLY for SBControlCenterWindow;
+    // defer SBMainSwitcherWindow / Home / App bars asynchronously to preserve 100% native iOS app open/close animations.
+    if (winIsCC) {
+      syncBar(self, false, true, "move_win_new_inline");
+    } else {
+      if (win && rec && (rec.isCCBar || rec.inCC)) {
         rec.inCC = false;
         rec.isCCBar = false;
         rec.expanded = false;
         rec.classified = false;
         rec.roleFinal = false;
       }
-      syncBar(self, false, true, "move_win_new_inline");
-    } else {
-      scheduleBarSync(self, false, true);
+      scheduleBarSync(self, false, false);
     }
   });
 
