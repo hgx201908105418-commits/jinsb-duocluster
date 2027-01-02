@@ -22,7 +22,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.7.7";
+  const VERSION = "1.7.8";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -2227,8 +2227,9 @@
   // ---------------- Hooks & Lifecycle ----------------
   cfg = readPrefs();
 
-  // Only 4 low-frequency, event-driven STUIStatusBar hooks — NO layoutSubviews / applyStyleAttributes: / hitTest:
-  // and ZERO CC global-toggle hooks (non-CC bars stay showRing=1 continuously; SBControlCenterWindow bars skip natively).
+  // Only 4 low-frequency, event-driven STUIStatusBar hooks — NO layoutSubviews / applyStyleAttributes: / hitTest:,
+  // ZERO synchronous syncBar() or repositionContainerInWindow() inside any STUIStatusBar hook so iOS App
+  // open/close animations never stall on frame 0; all layout/drawing defers asynchronously via 0.015s debounce.
   const hData = installHook("STUIStatusBar", "_updateWithAggregatedData:", (self, orig) => {
     orig();
     if (!active) return;
@@ -2236,7 +2237,7 @@
     if (rec && rec.hiddenViews.length > 0) {
       applyVisibility(rec, computeShowRing(rec), "data_inline");
     }
-    scheduleBarSync(self, false, !rec || !rec.container);
+    scheduleBarSync(self, false, false);
   });
 
   const hStyle = installHook("STUIStatusBar", "_updateStyleAttributes", (self, orig) => {
@@ -2244,21 +2245,14 @@
     if (!active) return;
     const rec = findRecordForBar(self);
     if (rec && rec.container) {
-      const win = safeCall(self, "window");
-      if (win) {
-        if (!rec.positionedInWin || isCCClassName(getClassName(win))) {
-          repositionContainerInWindow(rec, win, "style_attr");
-        }
-      } else {
-        rec.positionedInWin = false;
-      }
+      if (!safeCall(self, "window")) rec.positionedInWin = false;
       if (rec.hiddenViews.length > 0) {
         applyVisibility(rec, computeShowRing(rec), "style_inline");
       }
     }
     const isNew = !rec || !rec.container;
     if (isNew || isAdaptiveColorMode()) {
-      scheduleBarSync(self, isAdaptiveColorMode(), isNew);
+      scheduleBarSync(self, isAdaptiveColorMode(), false);
     }
   });
 
@@ -2268,13 +2262,7 @@
     const rec = findRecordForBar(self);
     if (rec && rec.container) {
       const win = safeCall(self, "window");
-      if (win) {
-        if (!rec.positionedInWin || isCCClassName(getClassName(win))) {
-          repositionContainerInWindow(rec, win, "fg_color");
-        }
-      } else {
-        rec.positionedInWin = false;
-      }
+      if (!win) rec.positionedInWin = false;
       if (rec.hiddenViews.length > 0) {
         applyVisibility(rec, computeShowRing(rec), "fg_inline");
       }
@@ -2286,21 +2274,14 @@
       }
       return;
     }
-    // Frame-0 synchronous mount ONLY for SBControlCenterWindow (CC(C) compact bar);
-    // defer SBMainSwitcherWindow / App launch-close bars asynchronously so iOS native animations never stall.
-    const win = safeCall(self, "window");
-    if (win && isCCClassName(getClassName(win))) {
-      const fresh = getOrCreateRecord(self);
-      if (color && isAdaptiveColorMode()) fresh.styleColor = color;
-      syncBar(self, false, true, "fg_new_inline");
-    } else if (color && isAdaptiveColorMode()) {
+    if (color && isAdaptiveColorMode()) {
       scheduleColorSync(self, color, false);
     } else {
       scheduleBarSync(self, false, false);
     }
   });
 
-  // One-shot window attachment lifecycle: catches newly attached CC(C) bars on frame 0 and defers App switcher bars asynchronously.
+  // One-shot window attachment lifecycle: lightweight flag/visibility update only; all sync/reposition defers asynchronously.
   const hMoveWin = installHook("STUIStatusBar", "didMoveToWindow", (self, orig) => {
     orig();
     if (!active) return;
@@ -2338,37 +2319,77 @@
           rec.classified = false;
           rec.roleFinal = false;
         }
-        if (!rec.positionedInWin || winIsCC) {
-          repositionContainerInWindow(rec, win, "move_win");
-        }
       } else {
         rec.positionedInWin = false;
       }
       if (rec.hiddenViews.length > 0) {
         applyVisibility(rec, computeShowRing(rec), "move_win_inline");
       }
-      scheduleBarSync(self, false, winIsCC);
+      scheduleBarSync(self, false, false);
       return;
     }
-    // Frame-0 synchronous mount ONLY for SBControlCenterWindow;
-    // defer SBMainSwitcherWindow / Home / App bars asynchronously to preserve 100% native iOS app open/close animations.
-    if (winIsCC) {
-      syncBar(self, false, true, "move_win_new_inline");
-    } else {
-      if (win && rec && (rec.isCCBar || rec.inCC)) {
-        rec.inCC = false;
-        rec.isCCBar = false;
-        rec.expanded = false;
-        rec.classified = false;
-        rec.roleFinal = false;
-      }
-      scheduleBarSync(self, false, false);
+    if (win && !winIsCC && rec && (rec.isCCBar || rec.inCC)) {
+      rec.inCC = false;
+      rec.isCCBar = false;
+      rec.expanded = false;
+      rec.classified = false;
+      rec.roleFinal = false;
     }
+    scheduleBarSync(self, false, false);
   });
 
+  // Cross-process foreground App status bar style lookup via FBSceneManager.
+  // Called ONLY inside SBControlCenterController._willDismiss (never in STUIStatusBar hooks or resolveTint).
+  function detectForegroundAppDarkStatusBar() {
+    try {
+      const FBSceneManager = safeClass("FBSceneManager");
+      if (!FBSceneManager || !responds(FBSceneManager, "sharedInstance")) return null;
+      const mgr = safeCall(FBSceneManager, "sharedInstance");
+      if (!mgr || !responds(mgr, "scenes")) return null;
+      const rawScenes = safeCall(mgr, "scenes");
+      if (!rawScenes) return null;
+      const arr = responds(rawScenes, "allObjects") ? safeCall(rawScenes, "allObjects") : rawScenes;
+      if (!arr || !arr.length) return null;
+
+      for (let i = 0; i < arr.length; i++) {
+        const scene = arr[i];
+        if (!scene) continue;
+        const idStr = responds(scene, "identifier") ? String(safeCall(scene, "identifier") || "") : "";
+        if (
+          !idStr ||
+          idStr.indexOf("SpringBoard") >= 0 ||
+          idStr.indexOf("ControlCenter") >= 0 ||
+          idStr.indexOf("CoverSheet") >= 0 ||
+          idStr.indexOf("SystemAperture") >= 0
+        ) {
+          continue;
+        }
+        const settings = responds(scene, "settings") ? safeCall(scene, "settings") : null;
+        if (!settings || !responds(settings, "isForeground") || !safeCall(settings, "isForeground")) continue;
+
+        const cs = responds(scene, "clientSettings") ? safeCall(scene, "clientSettings") : null;
+        if (cs && responds(cs, "statusBarStyle")) {
+          const st = Number(safeCall(cs, "statusBarStyle"));
+          if (st === 3) return true; // UIStatusBarStyleDarkContent (black text)
+          if (st === 1) return false; // UIStatusBarStyleLightContent (white text)
+          if (st === 0) {
+            let uis = 0;
+            if (responds(settings, "userInterfaceStyle")) uis = Number(safeCall(settings, "userInterfaceStyle"));
+            if (uis !== 1 && uis !== 2 && responds(cs, "userInterfaceStyle")) {
+              uis = Number(safeCall(cs, "userInterfaceStyle"));
+            }
+            if (uis === 1) return true; // Light interface -> dark/black status bar text
+            if (uis === 2) return false; // Dark interface -> light/white status bar text
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   // Silent pre-arm before CC(C) exits: quietly re-enforces nativeHidden=true + ringHidden=false on live non-CC
-  // bars (SBStatusBarWindow / Home / Lock / Switcher) using cached refs only, AND immediately refreshes CC(C)
-  // compact bar with lastKnownNonCCDark so light-App dismissal never flashes white text.
+  // bars (SBStatusBarWindow / Home / Lock / Switcher) using cached refs only, reads foreground App status bar
+  // dark/light state via FBSceneManager, and immediately refreshes CC(C) compact bar so light-App dismissal never flashes white.
   const hSBCCWillDismiss = installHook("SBControlCenterController", "_willDismiss", (self, orig) => {
     const res = orig();
     if (!active) return res;
@@ -2393,6 +2414,13 @@
       if (rec.host) safeCall(rec.host, "bringSubviewToFront:", rec.container);
       applyVisibility(rec, true, "sb_cc_will_dismiss_prearm");
     }
+    const appDark = detectForegroundAppDarkStatusBar();
+    if (appDark !== null) {
+      lastKnownNonCCDark = appDark;
+    }
+    try {
+      log(LOG_PREFIX + "cc_dismiss_dark | appDark=" + String(appDark) + " | finalDark=" + String(lastKnownNonCCDark));
+    } catch (_) {}
     const ccTint = makeWhite(lastKnownNonCCDark ? 0 : 1, 1);
     for (let i = 0; i < ordered.length; i++) {
       const rec = ordered[i];

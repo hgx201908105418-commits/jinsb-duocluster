@@ -510,6 +510,15 @@ function createJinsbHarness(opts = {}) {
     classes[name] = c;
     return c;
   }
+  classes.FBSceneManager = makeObj("FBSceneManager", {
+    sharedInstance: () =>
+      makeObj("FBSceneManager", {
+        scenes: () =>
+          makeObj("NSSet", {
+            allObjects: () => state.fbScenes.slice(),
+          }),
+      }),
+  });
   for (const [k, v] of Object.entries(classes)) {
     v.__methods.description = () => k;
   }
@@ -523,6 +532,7 @@ function createJinsbHarness(opts = {}) {
     sceneWindows: [],
     allWindows: [],
     apertureViews: [],
+    fbScenes: [],
     teachableContainers: [],
     grabberViews: [],
   };
@@ -899,6 +909,22 @@ function createJinsbHarness(opts = {}) {
     return "#" + h(m.r) + h(m.g) + h(m.b);
   }
 
+  function makeFBScene({ identifier, isForeground = true, statusBarStyle = 0, userInterfaceStyle = 0 } = {}) {
+    const settings = makeObj("FBSSceneSettings", {
+      isForeground: () => !!isForeground,
+      userInterfaceStyle: () => userInterfaceStyle,
+    });
+    const clientSettings = makeObj("UIApplicationSceneClientSettings", {
+      statusBarStyle: () => statusBarStyle,
+      userInterfaceStyle: () => userInterfaceStyle,
+    });
+    return makeObj("FBScene", {
+      identifier: () => identifier || "",
+      settings: () => settings,
+      clientSettings: () => clientSettings,
+    });
+  }
+
   return {
     state,
     logs,
@@ -911,6 +937,7 @@ function createJinsbHarness(opts = {}) {
     makeColorObj,
     makeViewObj,
     makeStatusBar,
+    makeFBScene,
     start,
     triggerDataUpdate,
     triggerFgColor,
@@ -1860,14 +1887,16 @@ test("21. Pixel-locked convertPoint:fromView:(nil) X anchor across Home & CC(C),
   compactWrapper.__methods["addSubview:"](ccCompact.bar);
   ccWin.__methods["addSubview:"](compactWrapper);
 
-  // Fire didMoveToWindow on brand-new live CC(C) bar -> MUST mount & hide stock glyphs SYNCHRONOUSLY BEFORE fireAfterTimers()!
+  // Fire didMoveToWindow on brand-new live CC(C) bar -> defers asynchronously (0.015s) to never stall SpringBoard main thread!
   h.triggerMoveToWindow(ccCompact.bar);
+  assert.equal(h.getContainer(ccCompact.fg), null, "didMoveToWindow must NOT synchronously mount/block main thread");
+  h.fireAfterTimers();
 
   const cCC = h.getContainer(ccCompact.fg);
-  assert.ok(cCC && cCC.__props.hidden === false, "new live CC(C) bar must mount and show ring synchronously on frame 0");
-  assert.equal(cSim.__props.hidden, true, "new CC(C) stock signal must be hidden on frame 0 (zero 1-2 frame flash)");
-  assert.equal(cWifi.__props.hidden, true, "new CC(C) stock wifi must be hidden on frame 0");
-  assert.equal(cBatt.__props.hidden, true, "new CC(C) stock battery must be hidden on frame 0");
+  assert.ok(cCC && cCC.__props.hidden === false, "new live CC(C) bar must mount and show ring on async flush");
+  assert.equal(cSim.__props.hidden, true, "new CC(C) stock signal must be hidden");
+  assert.equal(cWifi.__props.hidden, true, "new CC(C) stock wifi must be hidden");
+  assert.equal(cBatt.__props.hidden, true, "new CC(C) stock battery must be hidden");
 
   // 1) X coordinate pixel-locked to Home bar via convertPoint:fromView:(nil)
   const ccScreenCX = 83 + cCC.__props.frame[0] + cCC.__props.frame[2] / 2;
@@ -1908,6 +1937,7 @@ test("22. Silent _willDismiss pre-arms live Home bar before CC(C) exits (zero 1-
   compactWrapper.__methods["addSubview:"](ccCompact.bar);
   ccWin.__methods["addSubview:"](compactWrapper);
   h.triggerMoveToWindow(ccCompact.bar);
+  h.fireAfterTimers();
 
   const cCC = h.getContainer(ccCompact.fg);
   const ccScreenCX = fracX + cCC.__props.frame[0] + cCC.__props.frame[2] / 2;
@@ -2011,6 +2041,8 @@ test("24. Zero horizontal shift across Home, CC(C), and Notification Center pull
   const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 82, charging: false, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true });
   ccCompact.bar.__methods["setFrame:"]([0, 0, 384.67, 54]);
   ccCompact.fg.__methods["setFrame:"]([0, 0, 384.67, 54]);
+  const ccBattView = ccCompact.stockViews.find((v) => v.__class.includes("BatteryView"));
+  ccBattView.__methods["setFrame:"]([344 - 17.33, 21, 27, 13]);
 
   // 3) Pre-armed Notification Center bar created while win == nil, then attached inside an inset wrapper (+32.67pt)
   const ncWin = h.makeViewObj("SBCoverSheetWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
@@ -2037,8 +2069,9 @@ test("24. Zero horizontal shift across Home, CC(C), and Notification Center pull
   ncWrap.__methods["addSubview:"](ncBar.bar);
   ncWin.__methods["addSubview:"](ncWrap);
   h.triggerStyleUpdate(ncBar.bar, white);
+  h.fireAfterTimers();
 
-  // Verify synchronous coordinate correction BEFORE fireAfterTimers(): all 3 bars match screen-absolute X within < 0.5pt!
+  // Verify coordinate correction after async flush: all 3 bars match screen-absolute X within < 0.5pt!
   const appScreenCX = cApp.__props.frame[0] + cApp.__props.frame[2] / 2;
   const ccScreenCX = 17.33 + cCC.__props.frame[0] + cCC.__props.frame[2] / 2;
   const ncScreenCX = 32.67 + cNC.__props.frame[0] + cNC.__props.frame[2] / 2;
@@ -2051,8 +2084,7 @@ test("24. Zero horizontal shift across Home, CC(C), and Notification Center pull
   assert.ok(posLogs.some((l) => l.includes("SBControlCenterWindow")), "must log pos line for SBControlCenterWindow");
   assert.ok(posLogs.some((l) => l.includes("SBCoverSheetWindow")), "must log pos line for SBCoverSheetWindow");
 
-  // Flush async color updates: CC(C) follows lastKnownNonCCDark (black) instead of SBControlCenterWindow's hardcoded white!
-  h.fireAfterTimers();
+  // CC(C) follows lastKnownNonCCDark (black) instead of SBControlCenterWindow's hardcoded white!
   assert.equal(h.rgbHex(h.getLayers(cApp).dotActive.__props.fillColor), "#000000", "App bar must remain black");
   assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "CC(C) must use lastKnownNonCCDark (black), never hardcoded white");
 
@@ -2087,23 +2119,25 @@ test("25. CC(C) ring hides when CC(E) is expanded (no power-button overlap), sta
   ccWrap.__methods["addSubview:"](ccCompact.bar);
   ccWin.__methods["addSubview:"](ccWrap);
 
-  // Pull-down start: CC(C) attaches -> ring MUST be visible and locked to CC(C)'s own cBatt center.y (21 + 6.5 = 27.5, NOT Home clock or shifted up!)
+  // Pull-down start: CC(C) attaches -> ring mounts on async flush and stays locked to CC(C)'s own cBatt center.y
   h.triggerMoveToWindow(ccCompact.bar);
+  h.fireAfterTimers();
   const cCC = h.getContainer(ccCompact.fg);
   assert.ok(cCC && cCC.__props.hidden === false, "CC(C) ring must be visible during initial pull-down");
   const ccLocalCY = cCC.__props.frame[1] + cCC.__props.frame[3] / 2;
   const cBattCY = cBatt.__props.frame[1] + cBatt.__props.frame[3] / 2;
   assert.ok(Math.abs(ccLocalCY - cBattCY) < 0.25, `CC(C) local center.y (${ccLocalCY}) must align to its own battRect center.y (${cBattCY}), never float up`);
 
-  // CC expands: CC(E) expanded bar attaches to SBControlCenterWindow (even with alpha=0 preparing to fade in!) -> CC(C) ring MUST hide immediately!
+  // CC expands: CC(E) expanded bar attaches to SBControlCenterWindow (even with alpha=0 preparing to fade in!) -> CC(C) ring hides!
   const ccExpanded = h.makeStatusBar({ hasWindow: false, battery: 88, charging: false, fgColor: white, dualSimView: true, includeStockGlyphs: false });
   ccExpanded.bar.__props.alpha = 0;
   const expWrap = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [24, 0, 354, 54], window: ccWin }, { statusBar: () => ccExpanded.bar, mode: () => 1 });
   expWrap.__methods["addSubview:"](ccExpanded.bar);
   ccWin.__methods["addSubview:"](expWrap);
   h.triggerMoveToWindow(ccExpanded.bar);
+  h.fireAfterTimers();
 
-  assert.equal(cCC.__props.hidden, true, "CC(C) ring MUST hide immediately when CC(E) attaches (even at alpha=0) so it never overlaps the power button");
+  assert.equal(cCC.__props.hidden, true, "CC(C) ring MUST hide when CC(E) attaches (even at alpha=0) so it never overlaps the power button");
   assert.equal(cBatt.__props.hidden, true, "CC(C) native battery must stay hidden while CC is expanded");
 
   // User starts dismissing CC -> CC(C) ring immediately reappears with inherited black foreground color!
@@ -2130,7 +2164,6 @@ test("26. v1.7.4: CC(C) anchors to own battRect+delta (immune to wrapper animati
 
   // Build CC(C) whose animated wrapper has drifted to frame.x = 120 (bogus animation offset),
   // while its own native battery sits at local x = 224 (224 + 13.5 = 237.5).
-  // Expected localX = 237.5 + (-24.5) = 213.0 (completely independent of wrapper's bogus frame.x = 120!).
   const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] }, { safeAreaInsets: () => [62, 0, 34, 0] });
   const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 76, charging: false, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true, includeStockGlyphs: false });
   ccCompact.bar.__methods["setFrame:"]([0, 0, 303, 54]);
@@ -2141,6 +2174,7 @@ test("26. v1.7.4: CC(C) anchors to own battRect+delta (immune to wrapper animati
   ccWrap.__methods["addSubview:"](ccCompact.bar);
   ccWin.__methods["addSubview:"](ccWrap);
   h.triggerMoveToWindow(ccCompact.bar);
+  h.fireAfterTimers();
 
   const cCC = h.getContainer(ccCompact.fg);
   const ccLocalCX = cCC.__props.frame[0] + cCC.__props.frame[2] / 2;
@@ -2157,6 +2191,7 @@ test("26. v1.7.4: CC(C) anchors to own battRect+delta (immune to wrapper animati
   expWrap.__methods["addSubview:"](ccExpanded.bar);
   ccWin.__methods["addSubview:"](expWrap);
   h.triggerMoveToWindow(ccExpanded.bar);
+  h.fireAfterTimers();
   assert.equal(cCC.__props.hidden, true, "CC(C) hides when CC(E) attaches");
 
   // Dismiss starts -> CC(C) reappears; even if timer_discover fires while CC(E) is still fading out in ccWin, CC(C) MUST NOT be hidden!
@@ -2169,6 +2204,7 @@ test("26. v1.7.4: CC(C) anchors to own battRect+delta (immune to wrapper animati
   ccExpanded.bar.__methods["removeFromSuperview"]();
   ccExpanded.bar.__props.window = null;
   h.triggerMoveToWindow(ccExpanded.bar);
+  h.fireAfterTimers();
 
   // Re-open CC with a new CC(E) bar -> ccDismissing cleared and CC(C) hides cleanly again
   const ccExpanded2 = h.makeStatusBar({ hasWindow: false, battery: 76, charging: false, fgColor: white, dualSimView: true, includeStockGlyphs: false });
@@ -2176,6 +2212,7 @@ test("26. v1.7.4: CC(C) anchors to own battRect+delta (immune to wrapper animati
   expWrap2.__methods["addSubview:"](ccExpanded2.bar);
   ccWin.__methods["addSubview:"](expWrap2);
   h.triggerMoveToWindow(ccExpanded2.bar);
+  h.fireAfterTimers();
   assert.equal(cCC.__props.hidden, true, "new CC(E) attach on next CC open must suppress CC(C) again");
 });
 
@@ -2218,6 +2255,7 @@ test("27. v1.7.5: live battView center X refresh on CC(C) width shrink (600->355
   ccWrap.__methods["addSubview:"](ccCompact.bar);
   ccWin.__methods["addSubview:"](ccWrap);
   h.triggerMoveToWindow(ccCompact.bar);
+  h.fireAfterTimers();
 
   const cCC = h.getContainer(ccCompact.fg);
   assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "hidden white Home window must NOT pollute lastKnownNonCCDark");
@@ -2272,6 +2310,62 @@ test("28. v1.7.7: SBMainSwitcherWindow app open/close transition bars never bloc
   h.fireAfterTimers();
   const cSw = h.getContainer(swBar.fg);
   assert.ok(cSw && cSw.__props.hidden === false, "deferred after() flush must mount DuoCluster on SBMainSwitcherWindow bar");
+});
+
+test("29. v1.7.8: FBSceneManager cross-process foreground App dark/light detection in _willDismiss + zero sync syncBar/reposition in STUIStatusBar hooks", () => {
+  const h = createJinsbHarness({ numericBool: true });
+  const white = h.makeColorObj(1, 1, 1, 1);
+
+  // SpringBoard's own bar is white (e.g. dark wallpaper), so lastKnownNonCCDark starts as false!
+  const sbWin = h.makeViewObj("SBStatusBarWindow", { frame: [0, 0, 402, 874] });
+  const sbBar = h.makeStatusBar({ battery: 70, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true });
+  sbBar.bar.__props.window = sbWin;
+  h.state.bars.push(sbBar.bar);
+  h.start();
+
+  // Mount CC(C) compact bar
+  const ccWin = h.makeViewObj("SBControlCenterWindow", { frame: [0, 0, 402, 874] });
+  const ccCompact = h.makeStatusBar({ hasWindow: false, battery: 70, wifi: 3, cellularBars: 4, fgColor: white, dualSimView: true });
+  const ccWrap = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [0, 0, 402, 54], window: ccWin }, { statusBar: () => ccCompact.bar, mode: () => 0 });
+  ccWrap.__methods["addSubview:"](ccCompact.bar);
+  ccWin.__methods["addSubview:"](ccWrap);
+  h.triggerMoveToWindow(ccCompact.bar);
+  h.fireAfterTimers();
+  const cCC = h.getContainer(ccCompact.fg);
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#ffffff");
+
+  // 1) Foreground external light App (statusBarStyle === 3: DarkContent) -> _willDismiss overrides to black immediately!
+  h.state.fbScenes = [
+    h.makeFBScene({ identifier: "com.apple.SpringBoard", isForeground: true, statusBarStyle: 1 }),
+    h.makeFBScene({ identifier: "sceneID:com.tencent.xin-default", isForeground: true, statusBarStyle: 3 }),
+  ];
+  h.triggerSBCCWillDismiss();
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "statusBarStyle=3 must immediately render CC(C) black on _willDismiss");
+  assert.ok(h.logs.some((l) => l.includes("cc_dismiss_dark | appDark=true | finalDark=true")), "must log cc_dismiss_dark with appDark=true");
+
+  // 2) Foreground external dark App (statusBarStyle === 0 default + userInterfaceStyle === 2 Dark) -> _willDismiss overrides to white!
+  h.state.fbScenes = [
+    h.makeFBScene({ identifier: "sceneID:com.apple.Preferences-default", isForeground: true, statusBarStyle: 0, userInterfaceStyle: 2 }),
+  ];
+  h.triggerSBCCWillDismiss();
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#ffffff", "statusBarStyle=0 + userInterfaceStyle=2 must render CC(C) white");
+  assert.ok(h.logs.some((l) => l.includes("cc_dismiss_dark | appDark=false | finalDark=false")), "must log cc_dismiss_dark with appDark=false");
+
+  // 3) Foreground external light App (statusBarStyle === 0 default + userInterfaceStyle === 1 Light) -> _willDismiss overrides to black!
+  h.state.fbScenes = [
+    h.makeFBScene({ identifier: "sceneID:com.apple.mobilesafari-default", isForeground: true, statusBarStyle: 0, userInterfaceStyle: 1 }),
+  ];
+  h.triggerSBCCWillDismiss();
+  assert.equal(h.rgbHex(h.getLayers(cCC).dotActive.__props.fillColor), "#000000", "statusBarStyle=0 + userInterfaceStyle=1 must render CC(C) black");
+
+  // 4) No external foreground App (e.g. Home Screen / SpringBoard only) -> returns null, preserves lastKnownNonCCDark
+  h.state.fbScenes = [
+    h.makeFBScene({ identifier: "com.apple.SpringBoard", isForeground: true, statusBarStyle: 1 }),
+    h.makeFBScene({ identifier: "com.apple.ControlCenter", isForeground: true, statusBarStyle: 1 }),
+  ];
+  sbWin.__props.hidden = true;
+  h.triggerSBCCWillDismiss();
+  assert.ok(h.logs.some((l) => l.includes("cc_dismiss_dark | appDark=null | finalDark=true")), "no external app must return null and keep cached lastKnownNonCCDark");
 });
 
 
