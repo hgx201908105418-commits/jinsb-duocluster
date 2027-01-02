@@ -22,7 +22,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.7.2";
+  const VERSION = "1.7.3";
   const LOG_PREFIX = "DuoCluster " + VERSION + ": ";
   const DUO_TAG = 0x44554f31; // "DUO1"
   const DESIGN_SIZE = 436.0;
@@ -708,7 +708,7 @@
     safeCall(container, "setOpaque:", false);
     safeCall(container, "setUserInteractionEnabled:", false);
     safeCall(container, "setClipsToBounds:", false);
-    safeCall(container, "setAutoresizingMask:", 1); // UIViewAutoresizingFlexibleLeftMargin
+    safeCall(container, "setAutoresizingMask:", 0); // UIViewAutoresizingNone
     safeCall(container, "setBackgroundColor:", safeCall(safeClass("UIColor"), "clearColor"));
     safeCall(container, "setHidden:", true);
     safeCall(host, "addSubview:", container);
@@ -1199,12 +1199,8 @@
       const r = barRecords[i];
       if (!r || !r.expanded) continue;
       const w = safeCall(r.bar, "window");
-      if (!w || safeCall(w, "isHidden") || safeCall(r.bar, "isHidden")) continue;
-      const wa = Number(safeCall(w, "alpha"));
-      const ba = Number(safeCall(r.bar, "alpha"));
-      if ((!Number.isFinite(wa) || wa > 0.05) && (!Number.isFinite(ba) || ba > 0.05)) {
-        return true;
-      }
+      if (!w || !isCCClassName(getClassName(w)) || safeCall(w, "isHidden") || safeCall(r.bar, "isHidden")) continue;
+      return true;
     }
     return false;
   }
@@ -1544,7 +1540,15 @@
       if (responds(cur, "center") && b && b.length >= 4 && Number.isFinite(b[2])) {
         const c = safeCall(cur, "center");
         if (c && c.length >= 2 && Number.isFinite(c[0])) {
-          stepX = c[0] - b[2] / 2.0;
+          let anchorX = 0.5;
+          if (responds(cur, "layer")) {
+            const ly = safeCall(cur, "layer");
+            if (ly && responds(ly, "anchorPoint")) {
+              const ap = safeCall(ly, "anchorPoint");
+              if (ap && ap.length >= 2 && Number.isFinite(ap[0])) anchorX = ap[0];
+            }
+          }
+          stepX = c[0] - b[2] * anchorX;
         }
       } else {
         const f = safeCall(cur, "frame");
@@ -1855,16 +1859,16 @@
       const state = readStatusData(bar, ctx.stockCellText);
       const tint = resolveTint(bar, ctx.sigColor, ctx.rightLblColor, ctx.anyLblColor, rec);
 
-      // Align vertical Y uniformly to left clock label center.y + offsetY (cached in local bar coords for bars without clock, e.g. CC(C)).
+      // Align vertical Y to current bar's own battery vertical center first (avoids CC(C) floating up from Home clock Y).
       if (ctx.clockRect) {
         lastKnownClockCenterY = ctx.clockRect[1] + ctx.clockRect[3] / 2.0;
       }
-      const baseY = ctx.clockRect
-        ? ctx.clockRect[1] + ctx.clockRect[3] / 2.0
-        : lastKnownClockCenterY > 0
-          ? lastKnownClockCenterY
-          : ctx.battRect
-            ? ctx.battRect[1] + ctx.battRect[3] / 2.0
+      const baseY = ctx.battRect
+        ? ctx.battRect[1] + ctx.battRect[3] / 2.0
+        : ctx.clockRect
+          ? ctx.clockRect[1] + ctx.clockRect[3] / 2.0
+          : lastKnownClockCenterY > 0
+            ? lastKnownClockCenterY
             : hostH / 2.0;
       rec.lastBaseY = baseY;
       if (rec.lastSize !== sz) rec.lastRenderKey = "";
@@ -2221,6 +2225,9 @@
     if (rec) rec.dismissInheritedColor = null;
     if (win && isCCClassName(getClassName(win))) {
       ccDismissing = false;
+      if (rec && rec.expanded) {
+        syncCCCompactForExpandedState("cc_expanded_attach");
+      }
     } else if (rec && rec.expanded && !win) {
       ccDismissing = false;
       syncCCCompactForExpandedState("cc_expanded_detach");

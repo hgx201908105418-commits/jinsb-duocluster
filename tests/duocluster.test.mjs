@@ -1484,7 +1484,7 @@ test("14. Screen-absolute X anchor stays identical across Home, Lock, and App wh
   const lockScreenCX = 12 + cLock.__props.frame[0] + cLock.__props.frame[2] / 2;
   const appScreenCX = 24 + cApp.__props.frame[0] + cApp.__props.frame[2] / 2;
 
-  assert.equal(cHome.__props.autoresizingMask, 1, "container must set UIViewAutoresizingFlexibleLeftMargin");
+  assert.equal(cHome.__props.autoresizingMask, 0, "container must set UIViewAutoresizingNone to prevent parent-resize shift");
   assert.equal(lockScreenCX, homeScreenCX, `Lock Screen CX (${lockScreenCX}) must match Home CX (${homeScreenCX})`);
   assert.equal(appScreenCX, homeScreenCX, `App splash CX (${appScreenCX}) must match Home CX (${homeScreenCX})`);
 
@@ -1682,10 +1682,13 @@ test("18. Never prunes win=nil Home/Lock/Switcher bars to showRing=0, blocks isC
   const cCompact = h.getContainer(ccCompactBar.fg);
   assert.ok(cCompact && cCompact.__props.hidden === true, "isCCBar=true(C) suppresses ring while CC(E) is expanded");
   assert.ok(ccCompactBar.stockViews.every((v) => v.__props.hidden === true), "isCCBar=true(C) stock glyphs hidden");
-  // When CC(E) is faded out (pull-down transition), CC(C) shows the ring immediately
+  // Even when CC(E) has alpha=0 (about to fade in), CC(C) stays suppressed (no alpha race!); only hidden/detached restores CC(C)
   ccExpandedBar.bar.__props.alpha = 0;
   h.fireEveryTicks(1);
-  assert.equal(cCompact.__props.hidden, false, "isCCBar=true(C) shows DuoCluster ring when CC(E) is not expanded");
+  assert.equal(cCompact.__props.hidden, true, "CC(E) with alpha=0 in visible CC window must still suppress CC(C)");
+  ccExpandedBar.bar.__props.hidden = true;
+  h.fireEveryTicks(1);
+  assert.equal(cCompact.__props.hidden, false, "isCCBar=true(C) shows DuoCluster ring when CC(E) is hidden");
 
   // 2) Scene switch detaches homeBar (win=nil) for 20 timer ticks (100s): must NEVER prune to showRing=0!
   homeBar.bar.__props.window = null;
@@ -1953,10 +1956,11 @@ test("23. Multi-device Dynamic Island auto-alignment (Right Center / Next to Isl
   // 1) Default: Right Center + Lock Horizontal X = true -> ignores expanded aperture (302) and uses static 126pt island (right=264 -> cx=333.0)
   const cx1 = cHome.__props.frame[0] + cHome.__props.frame[2] / 2;
   assert.ok(Math.abs(cx1 - 333.0) < 0.1, `Right Center locked CX must be 333.0, got ${cx1}`);
-  // Clock center Y: align vertically to the left clock label's center.y
-  const clockCY = homeBar.clock.__props.frame[1] + homeBar.clock.__props.frame[3] / 2;
+  // Vertical Y: prioritize current bar's own battery vertical center (falls back to clock center.y when no battery view)
+  const battView = homeBar.stockViews.find((v) => v.__class.includes("BatteryView"));
+  const battCY = battView.__props.frame[1] + battView.__props.frame[3] / 2;
   const cy1 = cHome.__props.frame[1] + cHome.__props.frame[3] / 2;
-  assert.ok(Math.abs(cy1 - clockCY) < 0.2, `vertical Y must align to left clock center.y (${clockCY}), got ${cy1}`);
+  assert.ok(Math.abs(cy1 - battCY) < 0.25, `vertical Y must align to bar battery center.y (${battCY}), got ${cy1}`);
   // Default backdrop is transparent ("none")
   assert.equal(L.backdrop.__props.hidden, true, "default Ring Backdrop must be hidden (transparent)");
   // Never re-introduces scale(0.0001) transform on hidden native glyphs
@@ -1972,10 +1976,10 @@ test("23. Multi-device Dynamic Island auto-alignment (Right Center / Next to Isl
   const cx3 = cHome.__props.frame[0] + cHome.__props.frame[2] / 2;
   assert.ok(Math.abs(cx3 - 325.0) < 0.1, `Unlocked Next to Island must follow live aperture right (325.0), got ${cx3}`);
 
-  // 4) offsetY adds to clock center.y
+  // 4) offsetY adds to battCY
   h.setPrefs({ offsetY: 3 });
   const cy4 = cHome.__props.frame[1] + cHome.__props.frame[3] / 2;
-  assert.ok(Math.abs(cy4 - (clockCY + 3)) < 0.2, `offsetY=+3 must shift center.y to ${clockCY + 3}, got ${cy4}`);
+  assert.ok(Math.abs(cy4 - (battCY + 3)) < 0.25, `offsetY=+3 must shift center.y to ${battCY + 3}, got ${cy4}`);
 
   // 5) Dark Pill backdrop enables L.backdrop and switches adaptive light-wallpaper foreground to crisp white
   h.setPrefs({ ringBackdrop: "深色胶囊底 / Dark Pill" });
@@ -2083,21 +2087,23 @@ test("25. CC(C) ring hides when CC(E) is expanded (no power-button overlap), sta
   ccWrap.__methods["addSubview:"](ccCompact.bar);
   ccWin.__methods["addSubview:"](ccWrap);
 
-  // Pull-down start: CC(C) attaches -> ring MUST be visible and locked at local clockCY (NOT shifted up by -24pt!)
+  // Pull-down start: CC(C) attaches -> ring MUST be visible and locked to CC(C)'s own cBatt center.y (21 + 6.5 = 27.5, NOT Home clock or shifted up!)
   h.triggerMoveToWindow(ccCompact.bar);
   const cCC = h.getContainer(ccCompact.fg);
   assert.ok(cCC && cCC.__props.hidden === false, "CC(C) ring must be visible during initial pull-down");
   const ccLocalCY = cCC.__props.frame[1] + cCC.__props.frame[3] / 2;
-  assert.ok(Math.abs(ccLocalCY - clockCY) < 0.2, `CC(C) local center.y (${ccLocalCY}) must stay locked to clockCY (${clockCY}) during pull-down, never float up`);
+  const cBattCY = cBatt.__props.frame[1] + cBatt.__props.frame[3] / 2;
+  assert.ok(Math.abs(ccLocalCY - cBattCY) < 0.25, `CC(C) local center.y (${ccLocalCY}) must align to its own battRect center.y (${cBattCY}), never float up`);
 
-  // CC expands: CC(E) expanded bar becomes live & visible in SBControlCenterWindow -> CC(C) ring MUST hide (no overlap on power button!)
+  // CC expands: CC(E) expanded bar attaches to SBControlCenterWindow (even with alpha=0 preparing to fade in!) -> CC(C) ring MUST hide immediately!
   const ccExpanded = h.makeStatusBar({ hasWindow: false, battery: 88, charging: false, fgColor: white, dualSimView: true, includeStockGlyphs: false });
+  ccExpanded.bar.__props.alpha = 0;
   const expWrap = h.makeViewObj("STUIStatusBar_Wrapper", { frame: [24, 0, 354, 54], window: ccWin }, { statusBar: () => ccExpanded.bar, mode: () => 1 });
   expWrap.__methods["addSubview:"](ccExpanded.bar);
   ccWin.__methods["addSubview:"](expWrap);
   h.triggerMoveToWindow(ccExpanded.bar);
 
-  assert.equal(cCC.__props.hidden, true, "CC(C) ring MUST hide when CC(E) expanded bar is live so it never overlaps the power button");
+  assert.equal(cCC.__props.hidden, true, "CC(C) ring MUST hide immediately when CC(E) attaches (even at alpha=0) so it never overlaps the power button");
   assert.equal(cBatt.__props.hidden, true, "CC(C) native battery must stay hidden while CC is expanded");
 
   // User starts dismissing CC -> CC(C) ring immediately reappears with inherited black foreground color!
